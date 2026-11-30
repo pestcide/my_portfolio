@@ -44,18 +44,18 @@ my_portfolio/
 
 ### 后端
 
-1. 安装 Python 3.8+。
+1. 安装 Python 3.10+。
 2. 创建虚拟环境并激活（可使用 `venv`、`conda` 等）。
 3. 安装依赖：
    ```bash
    cd backend
    pip install -r requirements.txt
    ```
-4. 修改 `backend/auth.py` 中的 `SECRET_KEY`、`USERNAME` 和 `PASSWORD` 为你自己的值。
+4. 首次登录会初始化 `backend/auth_data.json`。公开部署前，在后台的「账号」页面修改初始密码，并备份该文件。
 
 ### 前端
 
-1. 安装 Node.js (推荐 18+)。
+1. 安装 Node.js 22.12 或更高版本。使用 Node.js 20 时需 20.19 或更高的 20.x 版本。
 2. 进入前端目录并安装依赖：
    ```bash
    cd frontend
@@ -185,18 +185,17 @@ sudo nginx -c /path/to/nginx.conf -s reload
 
 ## 📝 博客写作
 
-1. 在 `Blogs/` 目录中新建一个文件夹，名称即为文章标题。
-2. 在该文件夹内放置一个或多个 `.md` Markdown 文件。
-3. 文件可使用 GitHub 风格的扩展（表格、任务列表）、数学公式和代码高亮。
+1. 登录后台，在「文章」中点击「写文章」，或点击已有文章的标题继续编辑。
+2. 可视化编辑器支持标题、表格、代码块、公式和图片，也可以切换到 Markdown 源码。编辑会自动保存草稿，点击「预览」可以查看前台排版。
+3. 点击「发布」或「更新」才会更新公开页面。已上线文章继续使用原来的正文链接和相对配图路径。
 
-前端会自动抓取目录中 `.md` 文件并显示列表。
+已发布的 Markdown 与配图存放在 `Blogs/`。私有草稿、待发布配图和文章元数据存放在 `backend/.blog-drafts/`。迁移和备份时请连同 `Blogs/`、`Media/` 及 `backend/auth_data.json` 一起保留，并让 FastAPI 进程拥有写权限。Nginx 示例会对公开正文重新验证缓存。部署时先备份内容，再更新前端、后端和 Nginx 配置。
 
 ---
 
 ## 🔐 安全提醒
 
-- 当前认证机制为简单的用户名/密码硬编码，仅适合个人使用。如需公开部署，请改用数据库存储、HTTPS 和更强的密钥管理。
-- `SECRET_KEY` 不能公开以免 JWT 被伪造。
+- 后台为单管理员模式。公开部署请配置 HTTPS，并限制 `backend/auth_data.json` 的读取权限。该文件包含密码哈希和 JWT 签名密钥。
 
 ---
 

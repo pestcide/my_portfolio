@@ -6,11 +6,16 @@ import json
 import re
 import uuid
 from auth import verify_token, create_token, verify_user, change_password
+from blog_drafts import BlogDrafts, BlogStaticFiles, TEMP_PREFIX, summarize, write_atomic
 from fastapi import HTTPException, Depends, Form
 import shutil
 from fastapi import UploadFile, File
 from PIL import Image, ImageOps
 from datetime import datetime
+from functools import wraps
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import RLock
 
 
 app = FastAPI()
@@ -32,7 +37,7 @@ SIZES = {
 
 # 挂载静态目录
 app.mount("/Media", StaticFiles(directory=PHOTO_DIR), name="Media")
-app.mount("/Blogs", StaticFiles(directory=BLOG_DIR), name="Blogs")
+app.mount("/Blogs", BlogStaticFiles(directory=BLOG_DIR), name="Blogs")
 
 
 # ==================== 专辑（相册分组）数据层 ====================
@@ -40,6 +45,26 @@ app.mount("/Blogs", StaticFiles(directory=BLOG_DIR), name="Blogs")
 ALBUMS_FILE = os.path.join(PHOTO_DIR, "albums.json")
 UNCATEGORIZED_ID = "__uncategorized__"
 UNCATEGORIZED_NAME = "未分类"
+ALBUM_LOCK = RLock()
+
+
+def _with_album_lock(handler):
+    @wraps(handler)
+    def locked(*args, **kwargs):
+        with ALBUM_LOCK:
+            return handler(*args, **kwargs)
+
+    return locked
+
+
+def _photo_directory(folder):
+    if not folder or folder in {".", ".."} or any(char in folder for char in ("/", "\\", ":", "\0")):
+        raise HTTPException(400, "照片文件名不合法")
+    root = Path(PHOTO_DIR).resolve()
+    folder_path = root / folder
+    if folder_path.is_symlink() or folder_path.resolve().parent != root:
+        raise HTTPException(400, "照片目录不合法")
+    return folder_path
 
 
 def scan_photo_folders():
@@ -68,10 +93,13 @@ def _read_albums_file():
 
 def _write_albums_file(albums):
     """原子写入 albums.json（临时文件 + os.replace）"""
-    tmp_path = ALBUMS_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump({"albums": albums}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, ALBUMS_FILE)
+    tmp_path = Path(PHOTO_DIR) / f".albums-{uuid.uuid4().hex}.tmp"
+    try:
+        with tmp_path.open("x", encoding="utf-8") as f:
+            json.dump({"albums": albums}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, ALBUMS_FILE)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def get_album_state():
@@ -255,8 +283,6 @@ def upload_image(
     album_id: str = Form(None),
     user: str = Depends(verify_token)
 ):
-    def is_image(file: UploadFile):
-        return file.content_type.startswith("image/")
     def resize_keep_aspect(img: Image.Image, target: int) -> Image.Image:
         """
         保持横竖比例：
@@ -271,60 +297,50 @@ def upload_image(
             return img.copy()
 
         scale = target / long_edge
-        new_size = (int(w * scale), int(h * scale))
+        new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
 
         return img.resize(new_size, Image.LANCZOS)
-    # ① 校验是否为图片
-    if not is_image(file):
+
+    if not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "只能上传图片文件")
 
-    # ② 取文件名（去后缀）
-    filename = os.path.splitext(file.filename)[0]
-
-    # ③ 创建文件夹
-    folder_path = os.path.join(PHOTO_DIR, filename)
-
-    if os.path.exists(folder_path):
+    filename = os.path.splitext(file.filename or "")[0]
+    folder_path = _photo_directory(filename)
+    if folder_path.exists():
         raise HTTPException(400, "该图片已存在")
 
-    os.makedirs(folder_path, exist_ok=True)
-
-    # ④ 临时保存原图
-    temp_path = os.path.join(folder_path, "temp")
-
-    with open(temp_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-
     try:
-        with Image.open(temp_path) as img:
-            img = ImageOps.exif_transpose(img)
-            img = img.convert("RGB")
-            for target, quality in SIZES.items():
-                resized = resize_keep_aspect(img, target)
+        # 先并行转换照片，再串行提交照片目录和专辑归属。
+        with TemporaryDirectory(prefix=".upload-", dir=PHOTO_DIR) as staging:
+            converted = Path(staging) / "converted"
+            converted.mkdir()
+            with Image.open(file.file) as original:
+                image = ImageOps.exif_transpose(original).convert("RGB")
+                for target, quality in SIZES.items():
+                    resized = resize_keep_aspect(image, target)
+                    resized.save(converted / f"{target}.webp", "WEBP", quality=quality, method=6)
 
-                out_path = os.path.join(folder_path, f"{target}.webp")
-                resized.save(
-                    out_path,
-                    "WEBP",
-                    quality=quality,
-                    method=6
-                )
+            with ALBUM_LOCK:
+                if folder_path.exists():
+                    raise HTTPException(400, "该图片已存在")
 
-    except Exception:
-        shutil.rmtree(folder_path)
-        raise HTTPException(500, "图片处理失败")
+                target_album = None
+                if album_id and album_id != UNCATEGORIZED_ID:
+                    albums, _ = get_album_state()
+                    target_album = _find_album(albums, album_id)
+                    if target_album is None:
+                        raise HTTPException(404, "专辑不存在")
 
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-
-    # ⑤ 归入指定专辑（默认未分类，无需处理）
-    if album_id and album_id != UNCATEGORIZED_ID:
-        albums, _ = get_album_state()
-        alb = _find_album(albums, album_id)
-        if alb is not None and filename not in alb["photos"]:
-            alb["photos"].append(filename)
-            _write_albums_file(albums)
+                converted.rename(folder_path)
+                if target_album is not None:
+                    target_album["photos"].append(filename)
+                    try:
+                        _write_albums_file(albums)
+                    except OSError:
+                        shutil.rmtree(folder_path)
+                        raise
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise HTTPException(500, "图片处理或保存失败") from error
 
     return {
         "msg": "上传并转换成功",
@@ -335,13 +351,14 @@ def upload_image(
 
 
 @app.delete("/api/delete")
+@_with_album_lock
 def delete_image(
     folder: str,
     user: str = Depends(verify_token)
 ):
-    folder_path = os.path.join(PHOTO_DIR, folder)
+    folder_path = _photo_directory(folder)
 
-    if not os.path.exists(folder_path):
+    if not folder_path.is_dir():
         raise HTTPException(404, "图片文件夹不存在")
 
     shutil.rmtree(folder_path)
@@ -358,6 +375,7 @@ def get_me(user: str = Depends(verify_token)):
 # ==================== 专辑管理接口 ====================
 
 @app.get("/api/Albums")
+@_with_album_lock
 def list_albums():
     """返回全部专辑 + 未分类 + 全部照片（前台一次请求拿全）"""
     albums, disk = get_album_state()
@@ -408,6 +426,7 @@ def list_albums():
 
 
 @app.post("/api/Albums")
+@_with_album_lock
 def create_album(data: dict, user: str = Depends(verify_token)):
     name = (data.get("name") or "").strip()
     if not name:
@@ -435,6 +454,7 @@ def create_album(data: dict, user: str = Depends(verify_token)):
 
 
 @app.patch("/api/Albums/{album_id}")
+@_with_album_lock
 def update_album(album_id: str, data: dict, user: str = Depends(verify_token)):
     albums, _ = get_album_state()
     alb = _find_album(albums, album_id)
@@ -460,6 +480,7 @@ def update_album(album_id: str, data: dict, user: str = Depends(verify_token)):
 
 
 @app.delete("/api/Albums/{album_id}")
+@_with_album_lock
 def delete_album(album_id: str, user: str = Depends(verify_token)):
     if album_id == UNCATEGORIZED_ID:
         raise HTTPException(400, "未分类专辑不可删除")
@@ -477,6 +498,7 @@ def delete_album(album_id: str, user: str = Depends(verify_token)):
 
 
 @app.post("/api/Albums/{album_id}/photos")
+@_with_album_lock
 def move_photos_to_album(album_id: str, data: dict, user: str = Depends(verify_token)):
     """
     批量把照片移入指定专辑（一张照片只属于一个专辑，自动从其他专辑移除）。
@@ -516,6 +538,7 @@ def move_photos_to_album(album_id: str, data: dict, user: str = Depends(verify_t
 
 
 @app.delete("/api/Albums/{album_id}/photos")
+@_with_album_lock
 def remove_photos_from_album(album_id: str, data: dict, user: str = Depends(verify_token)):
     """批量把照片移出指定专辑（照片自动回到未分类）"""
     folders = data.get("folders") or []
@@ -541,12 +564,13 @@ def remove_photos_from_album(album_id: str, data: dict, user: str = Depends(veri
 
 @app.get("/api/Blogs")
 def list_blogs():
+    metadata = blog_drafts.published_details()
     blogs = []
 
     for folder in os.listdir(BLOG_DIR):
         folder_path = os.path.join(BLOG_DIR, folder)
 
-        if not os.path.isdir(folder_path):
+        if folder.startswith(TEMP_PREFIX) or not os.path.isdir(folder_path) or os.path.islink(folder_path):
             continue
 
         md_files = [
@@ -558,7 +582,7 @@ def list_blogs():
             md_path = os.path.join(folder_path, md)
             blogs.append({
                 "folder": folder,
-                "title": folder,
+                "title": metadata.get(folder, {}).get("title", folder),
                 "folder_url": f"/Blogs/{folder}",
                 "md_url": f"/Blogs/{folder}/{md}",
                 "date": datetime.fromtimestamp(
@@ -585,8 +609,11 @@ def scan_blog_folders():
     folders = []
     for name in os.listdir(BLOG_DIR):
         folder_path = os.path.join(BLOG_DIR, name)
-        if os.path.isdir(folder_path):
-            has_md = any(f.endswith(".md") for f in os.listdir(folder_path))
+        if not name.startswith(TEMP_PREFIX) and os.path.isdir(folder_path) and not os.path.islink(folder_path):
+            has_md = any(
+                entry.name.endswith(".md") and entry.is_file(follow_symlinks=False)
+                for entry in os.scandir(folder_path)
+            )
             if has_md:
                 folders.append(name)
     return folders
@@ -604,10 +631,8 @@ def _read_columns_file():
 
 
 def _write_columns_file(columns):
-    tmp_path = COLUMNS_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump({"columns": columns}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, COLUMNS_FILE)
+    data = json.dumps({"columns": columns}, ensure_ascii=False, indent=2).encode("utf-8")
+    write_atomic(COLUMNS_FILE, data, public=True)
 
 
 def get_columns_state():
@@ -637,18 +662,27 @@ def _find_column(columns, column_id):
     return next((c for c in columns if c["id"] == column_id), None)
 
 
+blog_drafts = BlogDrafts(BLOG_DIR, os.path.join(BASE_DIR, ".blog-drafts"), get_columns_state, _write_columns_file)
+app.include_router(blog_drafts.router())
+
+
 def safe_name(name):
     """校验文件/文件夹名：非空、不含路径分隔符与非法字符"""
+    if not isinstance(name, str):
+        return None
     name = (name or "").strip()
-    if not name or re.search(r'[\\/:*?"<>|]|\.\.', name):
+    if not name or name == "." or name.startswith(TEMP_PREFIX) or re.search(r'[\\/:*?"<>|\x00]|\.\.', name):
         return None
     return name
 
 
-def _post_payload(folder):
+def _post_payload(folder, metadata):
     """读取文章文件夹信息：md_url + 摘要"""
     folder_path = os.path.join(BLOG_DIR, folder)
-    md_files = sorted(f for f in os.listdir(folder_path) if f.endswith(".md"))
+    md_files = sorted(
+        entry.name for entry in os.scandir(folder_path)
+        if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False)
+    )
     if not md_files:
         return None
 
@@ -657,23 +691,17 @@ def _post_payload(folder):
     md_mtime = os.path.getmtime(md_path)
 
     # 摘要：正文第一个非标题/非代码/非图片的段落
-    description = ""
+    description = metadata.get("summary", "")
     try:
-        with open(md_path, "r", encoding="utf-8-sig", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith(("#", "```", "!", ">", "---", "|")):
-                    continue
-                description = line[:80]
-                break
+        if not description:
+            with open(md_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                description = summarize(f.read())
     except OSError:
         pass
 
     return {
         "folder": folder,
-        "title": folder,
+        "title": metadata.get("title", folder),
         "md_url": f"/Blogs/{folder}/{md}",
         "description": description,
         "date": datetime.fromtimestamp(md_mtime).strftime("%Y-%m-%d"),
@@ -690,15 +718,17 @@ def _strip_mtime(payload):
 # ==================== 专栏管理接口 ====================
 
 @app.get("/api/Columns")
+@blog_drafts.serialized
 def list_columns():
     """返回全部专栏 + 所有文章（一次请求，前台博客列表直接用）"""
     columns, disk = get_columns_state()
-    used = set()
+    metadata = blog_drafts.published_details()
+    posts_by_folder = {folder: _post_payload(folder, metadata.get(folder, {})) for folder in disk}
 
     column_list = []
     column_of = {}
     for col in columns:
-        posts = [_post_payload(f) for f in col["posts"]]
+        posts = [posts_by_folder.get(f) for f in col["posts"]]
         posts = [p for p in posts if p]
         posts.sort(key=lambda p: p["_mtime"], reverse=True)
         for p in posts:
@@ -711,8 +741,8 @@ def list_columns():
 
     # 全部文章（mtime 倒序）+ 归属信息
     all_posts = []
-    for f in disk:
-        p = _post_payload(f)
+    for f, post in posts_by_folder.items():
+        p = post.copy() if post else None
         if not p:
             continue
         column_id, column_name = column_of.get(f, (None, None))
@@ -733,6 +763,7 @@ def list_columns():
 
 
 @app.post("/api/Columns")
+@blog_drafts.serialized
 def create_column(data: dict, user: str = Depends(verify_token)):
     name = (data.get("name") or "").strip()
     if not name:
@@ -755,6 +786,7 @@ def create_column(data: dict, user: str = Depends(verify_token)):
 
 
 @app.patch("/api/Columns/{column_id}")
+@blog_drafts.serialized
 def update_column(column_id: str, data: dict, user: str = Depends(verify_token)):
     columns, _ = get_columns_state()
     col = _find_column(columns, column_id)
@@ -773,6 +805,7 @@ def update_column(column_id: str, data: dict, user: str = Depends(verify_token))
 
 
 @app.delete("/api/Columns/{column_id}")
+@blog_drafts.serialized
 def delete_column(column_id: str, user: str = Depends(verify_token)):
     columns, _ = get_columns_state()
     col = _find_column(columns, column_id)
@@ -786,6 +819,7 @@ def delete_column(column_id: str, user: str = Depends(verify_token)):
 
 
 @app.post("/api/Columns/{column_id}/posts")
+@blog_drafts.serialized
 def assign_posts_to_column(column_id: str, data: dict, user: str = Depends(verify_token)):
     """把文章归入专栏（一篇文章只属于一个专栏，自动从其他专栏移除）"""
     folders = data.get("folders") or []
@@ -814,6 +848,7 @@ def assign_posts_to_column(column_id: str, data: dict, user: str = Depends(verif
 
 
 @app.delete("/api/Columns/{column_id}/posts")
+@blog_drafts.serialized
 def remove_posts_from_column(column_id: str, data: dict, user: str = Depends(verify_token)):
     """把文章移出专栏（文章保留在"全部"列表）"""
     folders = data.get("folders") or []
@@ -839,6 +874,7 @@ def remove_posts_from_column(column_id: str, data: dict, user: str = Depends(ver
 # ==================== 博客在线编辑接口 ====================
 
 @app.post("/api/Blogs")
+@blog_drafts.serialized
 def create_blog(data: dict, user: str = Depends(verify_token)):
     """新建文章：创建文件夹 + index.md 模板"""
     title = safe_name(data.get("title"))
@@ -846,7 +882,7 @@ def create_blog(data: dict, user: str = Depends(verify_token)):
         raise HTTPException(400, "标题为空或包含非法字符（不允许 \\/:*?\"<>| ..）")
 
     folder_path = os.path.join(BLOG_DIR, title)
-    if os.path.exists(folder_path):
+    if os.path.lexists(folder_path) or blog_drafts.has_draft(title):
         raise HTTPException(400, "同名文章已存在")
 
     os.makedirs(folder_path, exist_ok=True)
@@ -871,7 +907,7 @@ def read_blog(folder: str, user: str = Depends(verify_token)):
     if not folder:
         raise HTTPException(400, "非法路径")
     folder_path = os.path.join(BLOG_DIR, folder)
-    if not os.path.isdir(folder_path):
+    if not os.path.isdir(folder_path) or os.path.islink(folder_path):
         raise HTTPException(404, "文章不存在")
 
     md_files = sorted(f for f in os.listdir(folder_path) if f.endswith(".md"))
@@ -893,6 +929,7 @@ def read_blog(folder: str, user: str = Depends(verify_token)):
 
 
 @app.put("/api/Blogs/{folder}")
+@blog_drafts.serialized
 def save_blog(folder: str, data: dict, user: str = Depends(verify_token)):
     """保存文章内容（写入该文件夹现有 md；不存在则创建 index.md）"""
     folder = safe_name(folder)
@@ -900,7 +937,7 @@ def save_blog(folder: str, data: dict, user: str = Depends(verify_token)):
         raise HTTPException(400, "非法路径")
 
     folder_path = os.path.join(BLOG_DIR, folder)
-    if not os.path.isdir(folder_path):
+    if not os.path.isdir(folder_path) or os.path.islink(folder_path):
         raise HTTPException(404, "文章不存在")
 
     content = data.get("content")
@@ -911,8 +948,7 @@ def save_blog(folder: str, data: dict, user: str = Depends(verify_token)):
     md = md_files[0] if md_files else "index.md"
 
     try:
-        with open(os.path.join(folder_path, md), "w", encoding="utf-8") as f:
-            f.write(content)
+        write_atomic(os.path.join(folder_path, md), content.encode("utf-8"), public=True)
     except OSError:
         raise HTTPException(500, "保存失败")
 
@@ -933,22 +969,11 @@ def delete_blog(folder: str, user: str = Depends(verify_token)):
     if not os.path.isdir(folder_path):
         raise HTTPException(404, "文章不存在")
 
-    shutil.rmtree(folder_path)
-
-    # 从专栏中移除
-    columns, _ = get_columns_state()
-    changed = False
-    for col in columns:
-        if folder in col["posts"]:
-            col["posts"].remove(folder)
-            changed = True
-    if changed:
-        _write_columns_file(columns)
-
-    return {"msg": "删除成功"}
+    return blog_drafts.delete(folder)
 
 
 @app.post("/api/Blogs/{folder}/images")
+@blog_drafts.serialized
 def upload_blog_image(
     folder: str,
     file: UploadFile = File(...),
@@ -960,7 +985,7 @@ def upload_blog_image(
         raise HTTPException(400, "非法路径")
 
     folder_path = os.path.join(BLOG_DIR, folder)
-    if not os.path.isdir(folder_path):
+    if not os.path.isdir(folder_path) or os.path.islink(folder_path):
         raise HTTPException(404, "文章不存在")
 
     if not file.content_type.startswith("image/"):

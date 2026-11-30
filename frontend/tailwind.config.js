@@ -1,5 +1,8 @@
+import animate from "tailwindcss-animate";
+import typography from "@tailwindcss/typography";
+
 /** @type {import('tailwindcss').Config} */
-module.exports = {
+export default {
     darkMode: ["class"],
     content: [
     "./index.html",
@@ -17,22 +20,20 @@ module.exports = {
   				'serif'
   			]
   		},
-  		colors: {
-  			paper: '#F0EEE6',
-  			'paper-raised': '#FAF9F5',
-  			ink: '#191919',
-  			'ink-soft': '#6B6862',
-  			'ink-faint': '#9C988F',
-  			line: '#E0DDD3',
-  			clay: '#D97757',
-  			'clay-dark': '#BD5D3F'
-  		},
   		borderRadius: {
   			lg: 'var(--radius)',
   			md: 'calc(var(--radius) - 2px)',
   			sm: 'calc(var(--radius) - 4px)'
   		},
   		colors: {
+			paper: '#F0EEE6',
+			'paper-raised': '#FAF9F5',
+			ink: '#191919',
+			'ink-soft': '#6B6862',
+			'ink-faint': '#9C988F',
+			line: '#E0DDD3',
+			clay: '#D97757',
+			'clay-dark': '#BD5D3F',
   			background: 'hsl(var(--background))',
   			foreground: 'hsl(var(--foreground))',
   			card: {
@@ -76,8 +77,5 @@ module.exports = {
   		}
   	}
   },
-  plugins: [
-    require("tailwindcss-animate"),     // 动画插件
-    require("@tailwindcss/typography"), // Markdown 排版插件
-  ],
+  plugins: [animate, typography],
 }

@@ -1,5 +1,8 @@
-﻿import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { Ellipsis } from "lucide-react";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useToast } from "@/components/ui/toast";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
@@ -9,453 +12,450 @@ import {
   dangerButtonClass,
 } from "../lib/ui-classes";
 
-const ALL_ID = "__all__";
+const POST_STATES = {
+  draft: { label: "草稿", className: "border-line text-ink-soft" },
+  published: { label: "已发布", className: "border-green-700/20 text-green-800" },
+  modified: { label: "待发布更新", className: "border-clay/30 text-clay-dark" },
+};
+const UNASSIGNED = "__none__";
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium" });
+const menuItemClass =
+  "block w-full cursor-default rounded-lg px-3 py-2 text-sm outline-none data-[highlighted]:bg-paper data-[disabled]:opacity-50";
 
-export default function BlogAdmin() {
-  const [data, setData] = useState({ columns: [], posts: [] });
-  const [filterColumn, setFilterColumn] = useState(ALL_ID);
-  const [search, setSearch] = useState("");
+async function request(path, token, { method = "GET", body, signal } = {}) {
+  const headers = { Authorization: "Bearer " + token };
+  if (body) headers["Content-Type"] = "application/json";
 
+  const response = await fetch(path, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    signal,
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.detail || "请求失败，请重试");
+  if (!data) throw new Error("无法读取服务端响应，请重试");
+  return data;
+}
+
+function editorPath(folder) {
+  return "/editor?folder=" + encodeURIComponent(folder);
+}
+
+export default function BlogAdmin({ token }) {
+  const [data, setData] = useState(null);
+  const [loadingError, setLoadingError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [createOpen, setCreateOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState(false);
-
-  const [newColumnName, setNewColumnName] = useState("");
-  const [creatingColumn, setCreatingColumn] = useState(false);
-  const [editingId, setEditingId] = useState(null);
-  const [editName, setEditName] = useState("");
-
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [search, setSearch] = useState(() => searchParams.get("q") || "");
+  const composingSearch = useRef(false);
   const navigate = useNavigate();
+  const location = useLocation();
   const toast = useToast();
   const { confirm } = useConfirm();
-  const token = localStorage.getItem("token");
 
-  const authHeaders = {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-  };
+  const filterColumn = searchParams.get("column") || "";
+  const filterStatus = searchParams.get("status") || "";
+  const returnParams = new URLSearchParams(searchParams);
+  if (search) returnParams.set("q", search);
+  else returnParams.delete("q");
+  const returnQuery = returnParams.toString();
+  const returnTo = location.pathname + (returnQuery ? "?" + returnQuery : "");
+  const scrollKey = "portfolio.blog-list.scroll:" + returnTo;
+
+  const refresh = useCallback((signal) => {
+    return request("/api/admin/posts", token, { signal })
+      .then((result) => {
+        if (signal?.aborted) return;
+        setData(result);
+        setLoadingError("");
+      })
+      .catch((error) => {
+        if (signal?.aborted) return;
+        setLoadingError(error.message);
+      });
+  }, [token]);
 
   useEffect(() => {
-    load();
-  }, []);
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    return () => controller.abort();
+  }, [loadAttempt, refresh]);
 
-  async function load() {
-    const res = await fetch("/api/Columns");
-    setData(await res.json());
+  useEffect(() => {
+    if (!data) return;
+    const position = sessionStorage.getItem(scrollKey);
+    if (position === null) return;
+    const frame = requestAnimationFrame(() => {
+      sessionStorage.removeItem(scrollKey);
+      window.scrollTo(0, Number(position));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [data, scrollKey]);
+
+  function rememberScroll() {
+    sessionStorage.setItem(scrollKey, String(window.scrollY));
   }
 
-  // ===== 新建文章 =====
-  async function handleCreate() {
+  function setFilter(name, value) {
+    setSearchParams((previous) => {
+      const next = new URLSearchParams(previous);
+      if (value) next.set(name, value);
+      else next.delete(name);
+      return next;
+    }, { replace: true });
+  }
+
+  async function handleCreate(event) {
+    event.preventDefault();
     const title = newTitle.trim();
-    if (!title) return;
+    if (!title || creating) return;
 
     setCreating(true);
     try {
-      const res = await fetch("/api/Blogs", {
+      const post = await request("/api/admin/posts", token, {
         method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ title }),
+        body: { title },
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "创建失败");
-
-      toast(`文章「${title}」已创建`, "success");
-      setNewTitle("");
-      navigate(`/editor?folder=${encodeURIComponent(d.folder)}`);
-    } catch (err) {
-      toast(err.message, "error");
+      rememberScroll();
+      navigate(editorPath(post.folder), { state: { returnTo } });
+    } catch (error) {
+      toast(error.message, "error");
     } finally {
       setCreating(false);
     }
   }
 
-  // ===== 删除文章 =====
-  async function handleDeletePost(folder) {
-    const ok = await confirm({
+  async function handleDelete(post) {
+    const accepted = await confirm({
       title: "删除文章",
-      description: `确定删除「${folder}」？文章内容与配图会一并删除，不可恢复。`,
-      confirmText: "删除",
+      description: "确定删除「" + post.title + "」？文章正文、配图和已发布版本将一并删除。",
+      confirmText: "删除文章",
     });
-    if (!ok) return;
+    if (!accepted) return;
 
     setDeleting(true);
     try {
-      const res = await fetch(`/api/Blogs/${encodeURIComponent(folder)}`, {
-        method: "DELETE",
-        headers: authHeaders,
+      await request("/api/admin/posts/" + encodeURIComponent(post.folder), token, { method: "DELETE" });
+      setData((current) => current && {
+        ...current,
+        posts: current.posts.filter((item) => item.folder !== post.folder),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "删除失败");
-
       toast("文章已删除", "success");
-      load();
-    } catch (err) {
-      toast(err.message, "error");
+    } catch (error) {
+      toast(error.message, "error");
     } finally {
       setDeleting(false);
     }
   }
 
-  // ===== 归入专栏 =====
-  async function handleAssign(folder, columnId) {
-    if (!columnId) return;
-    try {
-      const res = await fetch(`/api/Columns/${columnId}/posts`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ folders: [folder] }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "归入失败");
-
-      toast("已归入专栏", "success");
-      load();
-    } catch (err) {
-      toast(err.message, "error");
-    }
+  const columns = data?.columns || [];
+  const posts = data?.posts || [];
+  const columnNames = new Map(columns.map(({ id, name }) => [id, name]));
+  const postCounts = new Map();
+  for (const post of posts) {
+    postCounts.set(post.column_id, (postCounts.get(post.column_id) || 0) + 1);
   }
 
-  // ===== 移出专栏 =====
-  async function handleRemoveFromColumn(folder, columnId) {
-    try {
-      const res = await fetch(`/api/Columns/${columnId}/posts`, {
-        method: "DELETE",
-        headers: authHeaders,
-        body: JSON.stringify({ folders: [folder] }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "移出失败");
-
-      toast("已移出专栏", "success");
-      load();
-    } catch (err) {
-      toast(err.message, "error");
-    }
-  }
-
-  // ===== 新建专栏 =====
-  async function handleCreateColumn() {
-    const name = newColumnName.trim();
-    if (!name) return;
-
-    setCreatingColumn(true);
-    try {
-      const res = await fetch("/api/Columns", {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ name }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "创建失败");
-
-      toast(`专栏「${name}」已创建`, "success");
-      setNewColumnName("");
-      load();
-    } catch (err) {
-      toast(err.message, "error");
-    } finally {
-      setCreatingColumn(false);
-    }
-  }
-
-  // ===== 重命名专栏 =====
-  async function handleRenameColumn(columnId) {
-    const name = editName.trim();
-    if (!name) {
-      setEditingId(null);
-      return;
-    }
-    try {
-      const res = await fetch(`/api/Columns/${columnId}`, {
-        method: "PATCH",
-        headers: authHeaders,
-        body: JSON.stringify({ name }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "重命名失败");
-
-      toast(`已重命名为「${name}」`, "success");
-      load();
-    } catch (err) {
-      toast(err.message, "error");
-    } finally {
-      setEditingId(null);
-    }
-  }
-
-  // ===== 删除专栏 =====
-  async function handleDeleteColumn(columnId, name) {
-    const ok = await confirm({
-      title: "删除专栏",
-      description: `确定删除专栏「${name}」？文章不会被删除，仅脱离该专栏。`,
-      confirmText: "删除专栏",
-    });
-    if (!ok) return;
-
-    try {
-      const res = await fetch(`/api/Columns/${columnId}`, {
-        method: "DELETE",
-        headers: authHeaders,
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.detail || "删除失败");
-
-      toast(`专栏「${name}」已删除`, "success");
-      if (filterColumn === columnId) setFilterColumn(ALL_ID);
-      load();
-    } catch (err) {
-      toast(err.message, "error");
-    }
-  }
-
-  // ===== 筛选后的文章 =====
-  const filtered = data.posts.filter((p) => {
-    const matchColumn =
-      filterColumn === ALL_ID || p.column_id === filterColumn;
-    const matchSearch =
-      !search || p.title.toLowerCase().includes(search.toLowerCase());
-    return matchColumn && matchSearch;
+  const keyword = search.trim().toLocaleLowerCase();
+  const filtered = posts.filter((post) => {
+    const matchesColumn = !filterColumn ||
+      (filterColumn === UNASSIGNED ? !post.column_id : post.column_id === filterColumn);
+    const matchesStatus = !filterStatus || post.status === filterStatus;
+    const matchesSearch = !keyword ||
+      post.title.toLocaleLowerCase().includes(keyword) ||
+      post.summary?.toLocaleLowerCase().includes(keyword);
+    return matchesColumn && matchesStatus && matchesSearch;
   });
 
   return (
-    <div className="flex flex-col gap-14">
-      {/* ===== 新建文章 ===== */}
-      <section>
-        <h2 className="text-sm font-medium text-ink uppercase tracking-widest mb-6">
-          新建文章
-        </h2>
-
-        <div className="flex flex-col md:flex-row gap-4 items-start">
-          <input
-            value={newTitle}
-            onChange={(e) => setNewTitle(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleCreate()}
-            placeholder="文章标题（将作为文件夹名）"
-            className={`${inputClass} flex-1 w-full`}
+    <section aria-labelledby="admin-posts-title">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id="admin-posts-title" className="text-xl font-semibold text-ink">文章</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <ColumnsDialog
+            columns={columns}
+            postCounts={postCounts}
+            token={token}
+            onChanged={refresh}
+            onRemoved={(id) => {
+              if (filterColumn === id) setFilter("column", "");
+            }}
+            disabled={!data || Boolean(loadingError)}
           />
-          <button
-            onClick={handleCreate}
-            disabled={creating || !newTitle.trim()}
-            className={`${primaryButtonClass} shrink-0`}
+          <Dialog
+            open={createOpen}
+            onOpenChange={(open) => {
+              if (creating) return;
+              setCreateOpen(open);
+              if (!open) setNewTitle("");
+            }}
           >
-            {creating ? "创建中..." : "创建并编辑"}
+            <DialogTrigger asChild>
+              <button className={primaryButtonClass}>写文章</button>
+            </DialogTrigger>
+            <DialogContent aria-describedby={undefined} className="w-[calc(100%-2rem)] rounded-2xl bg-paper-raised">
+              <DialogTitle>新建文章</DialogTitle>
+              <form onSubmit={handleCreate} className="grid gap-4">
+                <label className="grid gap-2 text-sm text-ink">
+                  文章标题
+                  <input
+                    autoFocus
+                    value={newTitle}
+                    onChange={(event) => setNewTitle(event.target.value)}
+                    className={inputClass}
+                    disabled={creating}
+                    required
+                  />
+                </label>
+                <button disabled={creating || !newTitle.trim()} className={primaryButtonClass + " justify-self-end"}>
+                  {creating ? "创建中…" : "创建草稿"}
+                </button>
+              </form>
+            </DialogContent>
+          </Dialog>
+        </div>
+      </header>
+
+      <div className="my-5 grid gap-2 sm:grid-cols-[minmax(12rem,1fr)_minmax(8rem,auto)_minmax(8rem,auto)]">
+        <input
+          type="search"
+          aria-label="搜索文章"
+          placeholder="搜索标题或摘要"
+          value={search}
+          onCompositionStart={() => { composingSearch.current = true; }}
+          onCompositionEnd={(event) => {
+            composingSearch.current = false;
+            setFilter("q", event.currentTarget.value);
+          }}
+          onChange={(event) => {
+            const value = event.target.value;
+            setSearch(value);
+            if (!composingSearch.current) setFilter("q", value);
+          }}
+          className={inputClass + " min-w-0"}
+        />
+        <select
+          aria-label="按专栏筛选"
+          value={filterColumn}
+          onChange={(event) => setFilter("column", event.target.value)}
+          className={inputClass + " min-w-0"}
+        >
+          <option value="">全部专栏</option>
+          <option value={UNASSIGNED}>未归入专栏</option>
+          {columns.map((column) => <option key={column.id} value={column.id}>{column.name}</option>)}
+        </select>
+        <select
+          aria-label="按状态筛选"
+          value={filterStatus}
+          onChange={(event) => setFilter("status", event.target.value)}
+          className={inputClass + " min-w-0"}
+        >
+          <option value="">全部状态</option>
+          {Object.entries(POST_STATES).map(([id, status]) => <option key={id} value={id}>{status.label}</option>)}
+        </select>
+      </div>
+
+      {loadingError && (
+        <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-700/20 px-4 py-3 text-sm text-red-700">
+          <span>文章加载失败。{loadingError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setLoadingError("");
+              setLoadAttempt((attempt) => attempt + 1);
+            }}
+            className={ghostButtonClass}
+          >
+            重试
           </button>
         </div>
-      </section>
-
-      {/* ===== 文章管理 ===== */}
-      <section>
-        <div className="flex flex-col md:flex-row md:items-center gap-4 mb-6">
-          <h2 className="text-sm font-medium text-ink uppercase tracking-widest">
-            文章管理
-          </h2>
-          <div className="flex-1" />
-          <select
-            value={filterColumn}
-            onChange={(e) => setFilterColumn(e.target.value)}
-            className={`${inputClass} md:w-44 py-2`}
-          >
-            <option value={ALL_ID} className="bg-paper-raised">
-              全部专栏
-            </option>
-            {data.columns.map((c) => (
-              <option key={c.id} value={c.id} className="bg-paper-raised">
-                {c.name}
-              </option>
-            ))}
-            <option value="__none__" className="bg-paper-raised">
-              未归入专栏
-            </option>
-          </select>
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索标题"
-            className={`${inputClass} md:w-48 py-2`}
-          />
+      )}
+      {!data && !loadingError && <p role="status" className="py-12 text-center text-sm text-ink-soft">正在加载…</p>}
+      {data && (filtered.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-line py-14 text-center text-sm text-ink-soft">
+          {posts.length ? "没有匹配的文章" : "还没有文章"}
         </div>
-
-        {filtered.length === 0 ? (
-          <div className="py-16 text-sm text-ink-faint text-center border border-dashed border-line rounded-2xl">
-            {data.posts.length === 0 ? "暂无文章" : "没有匹配的文章"}
-          </div>
-        ) : (
-          <div className="divide-y divide-line border-y border-line/70">
-            {filtered.map((p) => (
-              <div key={p.folder} className="flex items-center gap-4 py-3">
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2.5">
-                    <div className="text-sm text-ink truncate">
-                      {p.title}
-                    </div>
-                    {p.column && (
-                      <span className="shrink-0 px-2 py-0.5 rounded-full border border-line text-[10px] text-ink-soft">
-                        {p.column}
-                      </span>
-                    )}
+      ) : (
+        <ul className="divide-y divide-line rounded-2xl border border-line bg-paper-raised">
+          {filtered.map((post) => {
+            const state = POST_STATES[post.status];
+            const updated = post.updated_at && new Date(post.updated_at);
+            return (
+              <li key={post.folder} className="flex min-w-0 items-start justify-between gap-3 px-4 py-4 sm:px-5">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <Link
+                      to={editorPath(post.folder)}
+                      state={{ returnTo }}
+                      onClick={rememberScroll}
+                      className="min-w-0 break-words font-semibold text-ink hover:text-clay-dark"
+                    >
+                      {post.title}
+                    </Link>
+                    {state && <span className={"shrink-0 rounded-full border px-2 py-0.5 text-xs " + state.className}>{state.label}</span>}
                   </div>
-                  <div className="text-xs text-ink-faint mt-0.5 flex gap-3">
-                    <span className="tabular-nums">{p.date}</span>
-                    {p.description && (
-                      <span className="truncate">{p.description}</span>
+                  {post.summary && <p className="mt-1 truncate text-sm text-ink-soft">{post.summary}</p>}
+                  <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-ink-soft">
+                    <span>{columnNames.get(post.column_id) || "未归入专栏"}</span>
+                    {updated && !Number.isNaN(updated.getTime()) && (
+                      <time dateTime={post.updated_at}>更新于 {dateFormat.format(updated)}</time>
                     )}
                   </div>
                 </div>
+                <DropdownMenu.Root modal={false}>
+                  <DropdownMenu.Trigger asChild>
+                    <button type="button" aria-label={post.title + "的更多操作"} className={ghostButtonClass + " shrink-0 p-2"}>
+                      <Ellipsis size={18} aria-hidden="true" />
+                    </button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content align="end" sideOffset={5} className="z-30 min-w-36 rounded-xl border border-line bg-paper-raised p-1 shadow-lg">
+                      <DropdownMenu.Item asChild>
+                        <Link to={editorPath(post.folder)} state={{ returnTo }} onClick={rememberScroll} className={menuItemClass}>编辑</Link>
+                      </DropdownMenu.Item>
+                      {post.md_url && (
+                        <DropdownMenu.Item asChild>
+                          <Link to={"/blog?md=" + encodeURIComponent(post.md_url)} className={menuItemClass}>查看已发布版本</Link>
+                        </DropdownMenu.Item>
+                      )}
+                      <DropdownMenu.Item
+                        disabled={deleting}
+                        onSelect={() => void handleDelete(post)}
+                        className={menuItemClass + " text-red-700"}
+                      >
+                        删除文章
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+              </li>
+            );
+          })}
+        </ul>
+      ))}
+    </section>
+  );
+}
 
-                <div className="flex items-center gap-2 shrink-0">
-                  {/* 归入专栏 */}
-                  <select
-                    value=""
-                    onChange={(e) => {
-                      if (e.target.value === "__none__" && p.column_id) {
-                        handleRemoveFromColumn(p.folder, p.column_id);
-                      } else if (e.target.value) {
-                        handleAssign(p.folder, e.target.value);
-                      }
-                      e.target.value = "";
-                    }}
-                    className="px-2.5 py-1.5 rounded-full bg-paper-raised border border-line text-xs text-ink-soft outline-none max-w-[120px]"
-                  >
-                    <option value="" disabled className="bg-paper-raised">
-                      {p.column ? p.column : "归入专栏"}
-                    </option>
-                    {p.column_id && (
-                      <option value="__none__" className="bg-paper-raised">
-                        移出专栏
-                      </option>
-                    )}
-                    {data.columns
-                      .filter((c) => c.id !== p.column_id)
-                      .map((c) => (
-                        <option
-                          key={c.id}
-                          value={c.id}
-                          className="bg-paper-raised"
-                        >
-                          {c.name}
-                        </option>
-                      ))}
-                  </select>
+function ColumnsDialog({ columns, postCounts, token, onChanged, onRemoved, disabled }) {
+  const [open, setOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [editName, setEditName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const { confirm } = useConfirm();
 
-                  <button
-                    onClick={() =>
-                      navigate(
-                        `/editor?folder=${encodeURIComponent(p.folder)}`
-                      )
-                    }
-                    className={ghostButtonClass}
-                  >
-                    编辑
-                  </button>
+  async function save(event, columnId) {
+    event.preventDefault();
+    const name = (columnId ? editName : newName).trim();
+    if (!name || busy) return;
 
-                  <button
-                    disabled={deleting}
-                    onClick={() => handleDeletePost(p.folder)}
-                    className={dangerButtonClass}
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+    setBusy(true);
+    try {
+      const suffix = columnId ? "/" + encodeURIComponent(columnId) : "";
+      await request("/api/Columns" + suffix, token, {
+        method: columnId ? "PATCH" : "POST",
+        body: { name },
+      });
+      if (columnId) setEditingId(null);
+      else setNewName("");
+      await onChanged();
+      toast(columnId ? "专栏已改名" : "专栏已创建", "success");
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
 
-      {/* ===== 专栏管理 ===== */}
-      <section>
-        <h2 className="text-sm font-medium text-ink uppercase tracking-widest mb-6">
-          专栏管理
-        </h2>
+  async function remove(column) {
+    const accepted = await confirm({
+      title: "删除专栏",
+      description: "删除「" + column.name + "」后，专栏中的文章将变为未归入专栏。",
+      confirmText: "删除专栏",
+    });
+    if (!accepted) return;
 
-        <div className="flex flex-col md:flex-row gap-4 items-center mb-8">
+    setBusy(true);
+    try {
+      await request("/api/Columns/" + encodeURIComponent(column.id), token, { method: "DELETE" });
+      onRemoved(column.id);
+      await onChanged();
+      toast("专栏已删除", "success");
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => {
+      setOpen(next);
+      if (!next) {
+        setEditingId(null);
+        setNewName("");
+      }
+    }}>
+      <DialogTrigger asChild>
+        <button disabled={disabled} className={ghostButtonClass + " px-4 py-2.5 text-sm"}>管理专栏</button>
+      </DialogTrigger>
+      <DialogContent aria-describedby={undefined} className="max-h-[85vh] w-[calc(100%-2rem)] overflow-y-auto rounded-2xl bg-paper-raised">
+        <DialogTitle>管理专栏</DialogTitle>
+        <form onSubmit={(event) => save(event)} className="flex flex-wrap items-center gap-2">
           <input
-            value={newColumnName}
-            onChange={(e) => setNewColumnName(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleCreateColumn()}
+            aria-label="新专栏名称"
             placeholder="新专栏名称"
-            className={`${inputClass} flex-1 w-full`}
+            value={newName}
+            onChange={(event) => setNewName(event.target.value)}
+            disabled={busy}
+            className={inputClass + " min-w-0 flex-1"}
           />
-          <button
-            onClick={handleCreateColumn}
-            disabled={creatingColumn || !newColumnName.trim()}
-            className={`${primaryButtonClass} shrink-0`}
-          >
-            {creatingColumn ? "创建中..." : "创建专栏"}
-          </button>
-        </div>
-
-        {data.columns.length === 0 ? (
-          <div className="py-12 text-sm text-ink-faint text-center border border-dashed border-line rounded-2xl">
-            暂无专栏
-          </div>
-        ) : (
-          <div className="divide-y divide-line border-y border-line/70">
-            {data.columns.map((c) => (
-              <div key={c.id} className="flex items-center gap-4 py-3">
-                <div className="flex-1 min-w-0">
-                  {editingId === c.id ? (
+          <button className={primaryButtonClass} disabled={busy || !newName.trim()}>添加</button>
+        </form>
+        {columns.length === 0 ? <p className="text-sm text-ink-soft">暂无专栏</p> : (
+          <ul className="divide-y divide-line">
+            {columns.map((column) => (
+              <li key={column.id} className="py-3">
+                {editingId === column.id ? (
+                  <form onSubmit={(event) => save(event, column.id)} className="flex flex-wrap items-center gap-2">
                     <input
                       autoFocus
+                      aria-label="专栏新名称"
                       value={editName}
-                      onChange={(e) => setEditName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") handleRenameColumn(c.id);
-                        if (e.key === "Escape") setEditingId(null);
-                      }}
-                      className="w-full max-w-xs px-3 py-1.5 rounded-lg bg-paper-raised border border-line text-sm text-ink outline-none"
+                      onChange={(event) => setEditName(event.target.value)}
+                      className={inputClass + " min-w-0 flex-1"}
+                      disabled={busy}
                     />
-                  ) : (
-                    <div className="text-sm text-ink truncate">
-                      {c.name}
+                    <button disabled={busy || !editName.trim()} className={ghostButtonClass}>保存</button>
+                    <button type="button" onClick={() => setEditingId(null)} className={ghostButtonClass}>取消</button>
+                  </form>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="break-words text-sm text-ink">{column.name}</p>
+                      <p className="text-xs text-ink-soft">{postCounts.get(column.id) || 0} 篇文章</p>
                     </div>
-                  )}
-                  <div className="text-xs text-ink-faint mt-0.5">
-                    {c.posts.length} 篇
+                    <div className="flex gap-2">
+                      <button disabled={busy} className={ghostButtonClass} onClick={() => {
+                        setEditingId(column.id);
+                        setEditName(column.name);
+                      }}>重命名</button>
+                      <button disabled={busy} className={dangerButtonClass} onClick={() => void remove(column)}>删除</button>
+                    </div>
                   </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {editingId === c.id ? (
-                    <>
-                      <button
-                        onClick={() => handleRenameColumn(c.id)}
-                        className={primaryButtonClass + " px-4 py-1.5 text-xs"}
-                      >
-                        保存
-                      </button>
-                      <button
-                        onClick={() => setEditingId(null)}
-                        className={ghostButtonClass}
-                      >
-                        取消
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        onClick={() => {
-                          setEditingId(c.id);
-                          setEditName(c.name);
-                        }}
-                        className={ghostButtonClass}
-                      >
-                        重命名
-                      </button>
-                      <button
-                        onClick={() => handleDeleteColumn(c.id, c.name)}
-                        className={dangerButtonClass}
-                      >
-                        删除
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
+                )}
+              </li>
             ))}
-          </div>
+          </ul>
         )}
-      </section>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
