@@ -78,11 +78,19 @@ class PublishPost(BaseModel):
     version: str
 
 
-class SavePost(PublishPost):
+class DraftFields(BaseModel):
     title: str
     summary: str
     column_id: Optional[str] = None
     content: str
+
+
+class SavePost(DraftFields, PublishPost):
+    pass
+
+
+class DiscardPost(PublishPost):
+    draft: Optional[DraftFields] = None
 
 
 class BlogDrafts:
@@ -352,6 +360,45 @@ class BlogDrafts:
                 record["published"]["request_version"] = data.version
                 self._write_record(connection, folder, record)
                 return self._response(folder, self._load(folder, record, columns), detailed=True)
+
+        @router.post("/{folder}/discard")
+        def discard_post(folder: str, data: DiscardPost):
+            with self.transaction() as (connection, _):
+                columns, _ = self.get_columns()
+                state = self._load(folder, self._record(connection, folder), columns)
+                record, live, published, version = state
+                last_discard = record.get("discard", {})
+                if last_discard.get("from") == data.version and last_discard.get("to") == version:
+                    return self._response(folder, state, detailed=True)
+                self._check_version(data.version, version)
+
+                if published:
+                    if published["version"] == record["version"]:
+                        return self._response(folder, state, detailed=True)
+                    live_column = next((column["id"] for column in columns if folder in column["posts"]), None)
+                    restored = {
+                        "title": published["title"], "summary": published["summary"], "column_id": live_column,
+                        "content": live.read_text(encoding="utf-8-sig", errors="replace"),
+                    }
+                else:
+                    if data.draft is None:
+                        raise HTTPException(400, "缺少打开文章时的草稿内容")
+                    restored = data.draft.model_dump()
+                    restored["title"] = restored["title"].strip()
+                    restored["summary"] = restored["summary"].strip()
+                    if not restored["title"]:
+                        raise HTTPException(400, "文章标题不能为空")
+                    if not any(c["id"] == restored["column_id"] for c in columns):
+                        restored["column_id"] = None
+
+                if published or any(record[key] != value for key, value in restored.items()):
+                    record.update(restored, version=uuid.uuid4().hex, updated_at=timestamp())
+                    if published:
+                        record["published"] = {**published, "version": record["version"]}
+                    state = self._load(folder, record, columns)
+                    record["discard"] = {"from": version, "to": state[3]}
+                    self._write_record(connection, folder, record)
+                return self._response(folder, state, detailed=True)
 
         router.delete("/{folder}")(self.delete)
 

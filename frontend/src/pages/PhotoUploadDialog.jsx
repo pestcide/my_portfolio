@@ -36,9 +36,10 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
   const [running, setRunning] = useState(false);
   const idRef = useRef(0);
   const toast = useToast();
-  const albumNames = new Map(albums.map(({ id, name }) => [id, name]));
+  const albumsById = new Map(albums.map((album) => [album.id, album]));
 
   const target = albumId || defaultAlbumId;
+  const targetAlbum = albumsById.get(target);
   const activeCount = queue.filter(({ status }) => status === "waiting" || status === "uploading").length;
   const finished = queue.length - activeCount;
   const failures = queue.filter(({ status }) => status === "error").length;
@@ -60,6 +61,7 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
       const body = new FormData();
       body.append("file", item.file);
       body.append("album_id", item.albumId);
+      body.append("expected_private", String(item.private));
       await request("/api/upload", { method: "POST", body });
       updateItem(item.id, { status: "done", file: null });
       return true;
@@ -93,12 +95,13 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
 
   function start(event) {
     event.preventDefault();
-    if (!pending.length || running || !albumNames.has(target)) return;
+    if (!pending.length || running || !targetAlbum) return;
     const items = pending.map((item) => ({
       ...item,
       name: item.file.name,
       albumId: target,
-      albumName: albumNames.get(target),
+      albumName: targetAlbum.name,
+      private: Boolean(targetAlbum.private),
       status: "waiting",
       error: "",
     }));
@@ -109,7 +112,8 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
   }
 
   function retry(item) {
-    if (running || !albumNames.has(item.albumId)) return;
+    const album = albumsById.get(item.albumId);
+    if (running || !album || Boolean(album.private) !== item.private) return;
     void run([item]);
   }
 
@@ -133,8 +137,8 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
               onChange={(event) => setAlbumId(event.target.value)}
               className={inputClass}
             >
-              {!albumNames.has(target) && <option value={target} disabled>专辑已删除，请重新选择</option>}
-              {albums.map((album) => <option key={album.id} value={album.id}>{album.name}</option>)}
+              {!targetAlbum && <option value={target} disabled>专辑已删除，请重新选择</option>}
+              {albums.map((album) => <option key={album.id} value={album.id}>{album.name}（{album.private ? "私密" : "公开"}）</option>)}
             </select>
           </label>
           <label className="grid gap-2 text-sm">
@@ -158,7 +162,7 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
               ))}
             </ul>
           )}
-          <button disabled={running || !pending.length || !albumNames.has(target)} className={primaryButtonClass + " justify-self-end"}>
+          <button disabled={running || !pending.length || !targetAlbum} className={primaryButtonClass + " justify-self-end"}>
             {pending.length ? "上传 " + pending.length + " 张照片" : "开始上传"}
           </button>
         </form>
@@ -186,38 +190,44 @@ export default function PhotoUploadDialog({ active, albums, defaultAlbumId, requ
               className="h-2 w-full accent-clay-dark"
             />
             <ul className="mt-3 divide-y divide-line">
-              {queue.map((item) => (
-                <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-                  <div className="min-w-0 max-w-full flex-1">
-                    <p className="truncate text-ink">{item.name}</p>
-                    <p className="truncate text-xs text-ink-soft">{albumNames.get(item.albumId) || item.albumName}</p>
-                    {item.status === "error" && (
-                      <p className="mt-1 break-words text-xs text-red-700">
-                        {albumNames.has(item.albumId) ? item.error : "原专辑已删除，请重新选图并指定新专辑。"}
-                      </p>
-                    )}
-                  </div>
-                  {item.status === "error" ? (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={running || !albumNames.has(item.albumId)}
-                        onClick={() => retry(item)}
-                        className={ghostButtonClass}
-                      >
-                        重试
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setQueue((previous) => previous.filter(({ id }) => id !== item.id))}
-                        className={ghostButtonClass}
-                      >
-                        移除
-                      </button>
+              {queue.map((item) => {
+                const album = albumsById.get(item.albumId);
+                const changed = album && Boolean(album.private) !== item.private;
+                const retryError = !album ? "原专辑已删除，请重新选图并指定新专辑。"
+                  : changed ? "原专辑可见性已变更，请重新选图并确认目标专辑。" : item.error;
+                return (
+                  <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                    <div className="min-w-0 max-w-full flex-1">
+                      <p className="truncate text-ink">{item.name}</p>
+                      <p className="truncate text-xs text-ink-soft">{album?.name || item.albumName}（{item.private ? "私密" : "公开"}）</p>
+                      {item.status === "error" && (
+                        <p className="mt-1 break-words text-xs text-red-700">
+                          {retryError}
+                        </p>
+                      )}
                     </div>
-                  ) : <span className="text-xs text-ink-soft">{UPLOAD_STATUS[item.status]}</span>}
-                </li>
-              ))}
+                    {item.status === "error" ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={running || !album || changed}
+                          onClick={() => retry(item)}
+                          className={ghostButtonClass}
+                        >
+                          重试
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQueue((previous) => previous.filter(({ id }) => id !== item.id))}
+                          className={ghostButtonClass}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    ) : <span className="text-xs text-ink-soft">{UPLOAD_STATUS[item.status]}</span>}
+                  </li>
+                );
+              })}
             </ul>
           </section>
         )}

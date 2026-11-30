@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useState } from "react";
 import { Dialog, DialogContent, DialogTitle } from "./dialog";
 
 const ConfirmContext = createContext(null);
@@ -14,6 +14,7 @@ export function ConfirmProvider({ children }) {
   const confirm = useCallback((opts) => {
     return new Promise((resolve) => setReq({ ...opts, resolve }));
   }, []);
+  const context = useMemo(() => ({ confirm }), [confirm]);
 
   const settle = (ok) => {
     req?.resolve(ok);
@@ -23,7 +24,7 @@ export function ConfirmProvider({ children }) {
   const danger = req?.danger !== false;
 
   return (
-    <ConfirmContext.Provider value={confirm}>
+    <ConfirmContext.Provider value={context}>
       {children}
 
       <Dialog open={!!req} onOpenChange={(open) => !open && settle(false)}>

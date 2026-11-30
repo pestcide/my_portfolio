@@ -1,40 +1,48 @@
 
 import { useState, useEffect } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { loginDestination, PRIVATE_PHOTOS_PATH } from "@/lib/photo-routes";
 
 export default function Login() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [checking, setChecking] = useState(true);
+  const [checking, setChecking] = useState(() => Boolean(localStorage.getItem("token")));
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const destination = loginDestination(searchParams.get("returnTo"));
+  const privateLogin = destination.startsWith(PRIVATE_PHOTOS_PATH);
 
   // ===== 检测 token 合法性 =====
   useEffect(() => {
     const token = localStorage.getItem("token");
 
-    if (!token) {
-      setChecking(false);
-      return;
-    }
+    if (!token) return;
+    const controller = new AbortController();
 
     fetch("/api/me", {
       headers: {
         Authorization: `Bearer ${token}`,
       },
+      cache: "no-store",
+      redirect: "error",
+      signal: controller.signal,
     })
       .then((res) => {
+        if (controller.signal.aborted) return;
         if (res.ok) {
-          window.location.href = "/admin";
+          navigate(destination, { replace: true });
         } else {
-          localStorage.removeItem("token");
+          if (res.status === 401 || res.status === 403) localStorage.removeItem("token");
           setChecking(false);
         }
       })
       .catch(() => {
-        localStorage.removeItem("token");
-        setChecking(false);
+        if (!controller.signal.aborted) setChecking(false);
       });
-  }, []);
+    return () => controller.abort();
+  }, [destination, navigate]);
 
   // ===== 登录 =====
   async function handleLogin(e) {
@@ -60,8 +68,9 @@ export default function Login() {
         throw new Error(data.detail || "登录失败");
       }
 
+      if (typeof data.token !== "string" || !data.token) throw new Error("登录响应缺少凭据，请重试");
       localStorage.setItem("token", data.token);
-      window.location.href = "/admin";
+      navigate(destination, { replace: true });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -73,7 +82,7 @@ export default function Login() {
   if (checking) {
     return (
       <div className="w-screen h-screen bg-paper flex items-center justify-center text-ink-faint text-sm">
-        Verifying token...
+        正在验证登录…
       </div>
     );
   }
@@ -82,15 +91,17 @@ export default function Login() {
     <div className="w-screen min-h-screen bg-paper text-ink flex items-center justify-center px-4 page-enter">
       <div className="w-full max-w-sm">
         <h1 className="font-display text-2xl font-semibold text-ink tracking-tight mb-1">
-          后台登录
+          {privateLogin ? "登录查看私密相册" : "后台登录"}
         </h1>
         <p className="text-xs text-ink-faint mb-10">
-          Golem 的摄影与博客 · 管理入口
+          {privateLogin ? "请使用网站账号登录。" : "Golem 的摄影与博客 · 管理入口"}
         </p>
 
         <form onSubmit={handleLogin} className="flex flex-col gap-4">
           <input
             type="text"
+            aria-label="用户名"
+            autoComplete="username"
             placeholder="用户名"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
@@ -100,6 +111,8 @@ export default function Login() {
 
           <input
             type="password"
+            aria-label="密码"
+            autoComplete="current-password"
             placeholder="密码"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
@@ -108,7 +121,7 @@ export default function Login() {
           />
 
           {error && (
-            <div className="text-red-600 text-xs">{error}</div>
+            <div role="alert" className="text-red-600 text-xs">{error}</div>
           )}
 
           <button
@@ -119,6 +132,7 @@ export default function Login() {
             {loading ? "登录中..." : "登录"}
           </button>
         </form>
+        {privateLogin && <Link to="/photos" className="mt-5 block text-center text-sm text-ink-soft hover:text-clay-dark">返回公开相册</Link>}
       </div>
     </div>
   );

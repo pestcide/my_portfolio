@@ -1,6 +1,10 @@
-import { useState, useEffect } from "react";
-import { useSearchParams, useNavigate } from "react-router-dom";
-import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { useCallback, useState, useEffect } from "react";
+import { Link, Navigate, useLocation, useSearchParams, useNavigate } from "react-router-dom";
+import { LockKeyhole } from "lucide-react";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import PrivatePhotoImage from "@/components/ui/private-photo-image";
+import { PRIVATE_PHOTOS_PATH, privatePhotosLogin } from "@/lib/photo-routes";
+import { ghostButtonClass } from "@/lib/ui-classes";
 
 const ALL_ID = "__all__";
 
@@ -18,9 +22,11 @@ function FadeImg({ className = "", ...props }) {
   );
 }
 
-export default function Photos() {
+export default function Photos({ privateGallery = false }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const token = privateGallery ? localStorage.getItem("token") : null;
   const [data, setData] = useState({
     albums: [],
     uncategorized: null,
@@ -28,23 +34,60 @@ export default function Photos() {
   });
   const [preview, setPreview] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [attempt, setAttempt] = useState(0);
 
   const activeId = searchParams.get("album") || ALL_ID;
 
+  const redirectToLogin = useCallback(() => {
+    if (localStorage.getItem("token") === token) localStorage.removeItem("token");
+    navigate(privatePhotosLogin(window.location.search), { replace: true });
+  }, [navigate, token]);
+
   useEffect(() => {
-    fetch("/api/Albums")
-      .then((res) => res.json())
-      .then((data) => {
-        setData(data);
-        setLoading(false);
-      })
-      .catch((err) => {
-        console.error("加载相册失败:", err);
-        setLoading(false);
-      });
-  }, []);
+    if (privateGallery && !token) return;
+    const controller = new AbortController();
+
+    async function load() {
+      try {
+        const response = await fetch(privateGallery ? "/api/private-albums" : "/api/Albums", {
+          headers: privateGallery ? { Authorization: "Bearer " + token } : undefined,
+          cache: privateGallery ? "no-store" : undefined,
+          redirect: privateGallery ? "error" : undefined,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (privateGallery && (response.status === 401 || response.status === 403)) {
+          redirectToLogin();
+          return;
+        }
+        if (!response.ok) throw new Error("无法加载相册");
+        const albums = await response.json();
+        if (!controller.signal.aborted) setData(albums);
+      } catch {
+        if (!controller.signal.aborted) setLoadError("相册加载失败，请重试。");
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }
+
+    void load();
+    return () => controller.abort();
+  }, [attempt, privateGallery, redirectToLogin, token]);
+
+  useEffect(() => {
+    if (!privateGallery) return;
+    function onStorage(event) {
+      if ((event.key === "token" || event.key === null) && !localStorage.getItem("token")) {
+        redirectToLogin();
+      }
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [privateGallery, redirectToLogin]);
 
   function setActive(id) {
+    setPreview(null);
     if (id === ALL_ID) {
       searchParams.delete("album");
       setSearchParams(searchParams, { replace: true });
@@ -57,7 +100,7 @@ export default function Photos() {
   const albumTabs = [
     { id: ALL_ID, name: "全部", photos: data.all_photos },
     ...data.albums,
-    ...(data.uncategorized ? [data.uncategorized] : []),
+    ...(!privateGallery && data.uncategorized ? [data.uncategorized] : []),
   ];
 
   const photos =
@@ -87,11 +130,13 @@ export default function Photos() {
     return () => window.removeEventListener("keydown", handler);
   });
 
+  if (privateGallery && !token) return <Navigate to={privatePhotosLogin(location.search)} replace />;
+
   return (
     <div className="relative w-full min-h-screen bg-paper text-ink">
       {/* 返回首页 */}
       <button
-        onClick={() => navigate("/")}
+        onClick={() => navigate(privateGallery ? "/photos" : "/")}
         className="
           fixed top-6 left-6 z-20
           h-9 px-4
@@ -110,16 +155,22 @@ export default function Photos() {
 
       <div className="relative z-10 max-w-7xl mx-auto px-6 py-16 page-enter">
         {/* ===== 页头 ===== */}
-        <div className="flex items-end justify-between mb-10">
+        <div className="mb-10 flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="font-display text-4xl font-semibold tracking-tight">
-              相册
+              {privateGallery ? "私密相册" : "相册"}
             </h1>
             <p className="text-sm text-ink-faint mt-1">Photographs</p>
           </div>
-          <span className="text-sm text-ink-faint tabular-nums">
-            {photos.length} 张
-          </span>
+          <div className="flex items-center gap-3">
+            {!privateGallery && (
+              <Link to={PRIVATE_PHOTOS_PATH} className={ghostButtonClass + " inline-flex items-center gap-1.5 px-3.5 py-2"}>
+                <LockKeyhole size={14} aria-hidden="true" />
+                私密相册
+              </Link>
+            )}
+            <span className="text-sm text-ink-faint tabular-nums">{photos.length} 张</span>
+          </div>
         </div>
 
         <div className="flex gap-10">
@@ -156,6 +207,7 @@ export default function Photos() {
           <div className="flex-1 min-w-0">
             {/* ===== 移动端专辑下拉 ===== */}
             <select
+              aria-label="按专辑筛选"
               value={activeId}
               onChange={(e) => setActive(e.target.value)}
               className="lg:hidden w-full mb-6 px-4 py-2.5 rounded-xl bg-paper-raised border border-line text-sm text-ink outline-none"
@@ -172,6 +224,15 @@ export default function Photos() {
               <div className="text-ink-faint text-sm py-20 text-center">
                 加载中...
               </div>
+            ) : loadError ? (
+              <div role="alert" className="space-y-3 py-20 text-center text-sm text-ink-soft">
+                <p>{loadError}</p>
+                <button className={ghostButtonClass} type="button" onClick={() => {
+                  setLoading(true);
+                  setLoadError("");
+                  setAttempt((previous) => previous + 1);
+                }}>重试</button>
+              </div>
             ) : photos.length === 0 ? (
               <div className="text-ink-faint text-sm py-20 text-center">
                 该专辑暂无照片
@@ -179,17 +240,30 @@ export default function Photos() {
             ) : (
               <div className="columns-2 md:columns-4 xl:columns-5 gap-4 space-y-4">
                 {photos.map((photo) => (
-                  <div
+                  <button
+                    type="button"
                     key={photo.folder}
-                    className="break-inside-avoid cursor-pointer group"
+                    aria-label={"预览 " + photo.folder}
+                    className="group block w-full break-inside-avoid rounded-xl text-left"
                     onClick={() => setPreview(photo)}
                   >
-                    <FadeImg
-                      src={photo.thumb}
-                      alt={photo.folder}
-                      className="w-full rounded-xl mb-4 transition-transform duration-300 group-hover:scale-[1.02] shadow-[0_2px_12px_rgba(25,25,25,0.08)]"
-                    />
-                  </div>
+                    {privateGallery ? (
+                      <PrivatePhotoImage
+                        src={photo.thumb}
+                        token={token}
+                        alt={photo.folder}
+                        onUnauthorized={redirectToLogin}
+                        className="w-full rounded-xl shadow-sm"
+                        placeholderClassName="aspect-[4/3] w-full rounded-xl bg-paper-raised text-ink-soft"
+                      />
+                    ) : (
+                      <FadeImg
+                        src={photo.thumb}
+                        alt={photo.folder}
+                        className="w-full rounded-xl transition-transform duration-300 group-hover:scale-[1.02] shadow-[0_2px_12px_rgba(25,25,25,0.08)]"
+                      />
+                    )}
+                  </button>
                 ))}
               </div>
             )}
@@ -200,6 +274,7 @@ export default function Photos() {
       {/* ===== 预览弹窗（保留暗底） ===== */}
       <Dialog open={!!preview} onOpenChange={() => setPreview(null)}>
         <DialogContent
+          aria-describedby={undefined}
           className="
             z-50
             w-[95vw]
@@ -214,13 +289,23 @@ export default function Photos() {
             focus:outline-none
           "
         >
+          <DialogTitle className="sr-only">照片预览</DialogTitle>
           {preview && (
             <>
-              <img
-                src={preview.full}
-                alt={preview.folder}
-                className="max-w-full max-h-full object-contain"
-              />
+              {privateGallery ? (
+                <PrivatePhotoImage
+                  key={preview.folder}
+                  src={preview.full}
+                  token={token}
+                  alt={preview.folder}
+                  onUnauthorized={redirectToLogin}
+                  lazy={false}
+                  className="max-h-full max-w-full object-contain"
+                  placeholderClassName="h-24 w-full text-neutral-300"
+                />
+              ) : (
+                <img src={preview.full} alt={preview.folder} className="max-w-full max-h-full object-contain" />
+              )}
 
               {/* 计数 + 操作提示 */}
               {previewIndex >= 0 && (
@@ -236,6 +321,8 @@ export default function Photos() {
               {photos.length > 1 && (
                 <>
                   <button
+                    type="button"
+                    aria-label="上一张"
                     onClick={(e) => {
                       e.stopPropagation();
                       stepPreview(-1);
@@ -245,6 +332,8 @@ export default function Photos() {
                     ←
                   </button>
                   <button
+                    type="button"
+                    aria-label="下一张"
                     onClick={(e) => {
                       e.stopPropagation();
                       stepPreview(1);

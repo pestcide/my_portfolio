@@ -5,3 +5,4 @@ Blogs
 .codegraph
 backend/auth_data.json
 backend/.blog-drafts/
+backend/.private-media/

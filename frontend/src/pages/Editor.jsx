@@ -61,18 +61,21 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
   const [showSettings, setShowSettings] = useState(false);
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
-  const [publishing, setPublishing] = useState(false);
+  const [operation, setOperation] = useState(null);
+  const [editorGeneration, setEditorGeneration] = useState(0);
   const [uploads, setUploads] = useState(0);
 
   const serverRef = useRef(initialPost);
   const richRead = useRef(null);
   const saveRequest = useRef(null);
-  const publishLock = useRef(false);
-  const pendingUploads = useRef(0);
+  const operationLock = useRef(false);
+  const activeEditor = useRef(0);
+  const pendingUploads = useRef(new Set());
   const draftAssets = useRef(new Map((initialPost.images ?? []).map(({ src, url }) => [src, url])));
   const assetScope = useRef(null);
   const dirty = !formMatches(fields, serverPost);
   const validTitle = Boolean(fields.title.trim());
+  const busy = operation !== null;
 
   useEffect(() => {
     const scope = { abort: new AbortController(), fetched: new Map(), objectUrls: new Set() };
@@ -155,7 +158,7 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
   }
 
   function saveNow() {
-    if (publishLock.current || error?.cause.status === 409) return;
+    if (operationLock.current || error?.cause.status === 409) return;
     const draft = snapshot();
     if (!draft.title) return;
     updateField("content", draft.content);
@@ -163,9 +166,9 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
   }
 
   async function publish() {
-    if (publishLock.current || pendingUploads.current || error?.cause.status === 409) return;
-    publishLock.current = true;
-    setPublishing(true);
+    if (operationLock.current || pendingUploads.current.size || error?.cause.status === 409) return;
+    operationLock.current = true;
+    setOperation("publish");
 
     try {
       await saveRequest.current;
@@ -185,38 +188,81 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
     } catch (failure) {
       setError({ cause: failure, action: "publish" });
     } finally {
-      publishLock.current = false;
-      setPublishing(false);
+      operationLock.current = false;
+      setOperation(null);
     }
   }
 
-  async function uploadImage(file) {
-    pendingUploads.current += 1;
-    setUploads(pendingUploads.current);
+  function uploadImage(file) {
+    if (operationLock.current) return Promise.reject(new Error("请等待当前操作完成再插入图片。"));
 
-    try {
-      const body = new FormData();
-      body.set("file", file);
-      const { src, url } = await adminRequest(`${postPath}/images`, token, { method: "POST", body });
+    const body = new FormData();
+    body.set("file", file);
+    const request = adminRequest(`${postPath}/images`, token, { method: "POST", body }).then(({ src, url }) => {
       draftAssets.current.set(src, url);
       return src;
-    } catch (failure) {
+    }).catch((failure) => {
       toast(failure.message || "图片上传失败", "error");
       throw failure;
+    }).finally(() => {
+      pendingUploads.current.delete(request);
+      setUploads(pendingUploads.current.size);
+    });
+    pendingUploads.current.add(request);
+    setUploads(pendingUploads.current.size);
+    return request;
+  }
+
+  async function discard() {
+    if (operationLock.current || error?.cause.status === 409) return;
+    operationLock.current = true;
+    setOperation("discard");
+
+    try {
+      const published = Boolean(serverRef.current.md_url);
+      const accepted = await confirm({
+        title: "放弃更改？",
+        description: published
+          ? "未发布的修改会被丢弃，包括已经自动保存的内容。文章将恢复到最近一次发布的版本。"
+          : "本次打开文章后做的修改会被丢弃，包括已经自动保存的内容。草稿将恢复到打开时的版本。",
+        confirmText: "放弃更改",
+      });
+      if (!accepted) return;
+
+      const savingDraft = saveRequest.current;
+      if (savingDraft && !(await savingDraft)) return;
+      await Promise.allSettled(pendingUploads.current);
+
+      const restored = await adminRequest(`${postPath}/discard`, token, {
+        method: "POST",
+        body: { version: serverRef.current.version, draft: published ? undefined : editorFields(initialPost) },
+      });
+      activeEditor.current += 1;
+      richRead.current = null;
+      draftAssets.current = new Map((restored.images ?? []).map(({ src, url }) => [src, url]));
+      updateServer(restored);
+      setFields(editorFields(restored));
+      setEditorGeneration(activeEditor.current);
+      setFormatNotice("");
+      setPreview(false);
+      setError(null);
+      toast(published ? "已恢复到最近发布的版本" : "已恢复到打开时的草稿", "success");
+    } catch (failure) {
+      setError({ cause: failure, action: "discard" });
     } finally {
-      pendingUploads.current -= 1;
-      setUploads(pendingUploads.current);
+      operationLock.current = false;
+      setOperation(null);
     }
   }
 
   const autosave = useEffectEvent(saveNow);
-  const hasUnsavedWork = useEffectEvent(() => !formMatches(snapshot(), serverRef.current) || pendingUploads.current > 0);
+  const hasUnsavedWork = useEffectEvent(() => !formMatches(snapshot(), serverRef.current) || pendingUploads.current.size > 0);
 
   useEffect(() => {
-    if (!dirty || saving || publishing || error || !validTitle) return;
+    if (!dirty || saving || busy || error || !validTitle) return;
     const timer = setTimeout(() => autosave(), 900);
     return () => clearTimeout(timer);
-  }, [dirty, saving, publishing, error, validTitle, fields]);
+  }, [dirty, saving, busy, error, validTitle, fields]);
 
   useEffect(() => {
     function handleKeyboard(event) {
@@ -255,7 +301,7 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
 
   async function returnToList() {
     const draft = snapshot();
-    if (!formMatches(draft, serverRef.current) || pendingUploads.current) {
+    if (!formMatches(draft, serverRef.current) || pendingUploads.current.size) {
       const leave = await confirm({
         title: "离开编辑？",
         description: "尚有修改未保存或图片正在上传。",
@@ -276,19 +322,28 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
   }
 
   const conflicting = error?.cause.status === 409;
-  const publicationFailed = error?.action === "publish";
-  const status = publishing ? "正在发布…" : saving ? "正在保存…" : error ? "有待处理的操作"
+  const publishing = operation === "publish";
+  const discarding = operation === "discard";
+  const status = publishing ? "正在发布…" : discarding ? "正在恢复…" : saving ? "正在保存…" : error ? "有待处理的操作"
     : dirty ? "尚未保存" : serverPost.status === "published" ? "已发布" : "草稿已保存";
   const publishText = serverPost.md_url ? "更新文章" : "发布文章";
-  const canPublish = validTitle && !publishing && !uploads && !conflicting
+  const canPublish = validTitle && !busy && !uploads && !conflicting
     && (dirty || serverPost.status !== "published");
+  const canDiscard = !busy && !conflicting && (dirty || uploads > 0 || (
+    serverPost.md_url ? serverPost.status === "modified" : !formMatches(fields, initialPost)
+  ));
+  const errorAction = {
+    save: { label: "重试保存", handler: saveNow },
+    publish: { label: "重试发布", handler: publish },
+    discard: { label: "重试放弃更改", handler: discard },
+  }[error?.action];
 
   return (
     <div className="min-h-screen bg-paper text-ink">
       <header className="sticky top-0 z-30 border-b border-line bg-paper-raised">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
-            <button type="button" onClick={returnToList} disabled={publishing}
+            <button type="button" onClick={returnToList} disabled={busy}
               className="inline-flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-soft hover:text-clay-dark disabled:opacity-40">
               <ArrowLeft size={16} aria-hidden="true" /> 文章列表
             </button>
@@ -296,8 +351,11 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
             <span role="status" className="truncate text-xs text-ink-soft">{status}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className={ghostButtonClass} onClick={discard} disabled={!canDiscard}>
+              放弃更改
+            </button>
             <button type="button" className={ghostButtonClass} onClick={togglePreview}
-              disabled={publishing || uploads > 0} aria-pressed={preview}>
+              disabled={busy || uploads > 0} aria-pressed={preview}>
               <span className="inline-flex items-center gap-1.5"><Eye size={13} aria-hidden="true" /> {preview ? "返回编辑" : "预览"}</span>
             </button>
             <button type="button" className={primaryButtonClass} onClick={publish} disabled={!canPublish}>
@@ -309,11 +367,11 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
               </summary>
               <div className="absolute right-0 z-40 mt-2 grid w-40 gap-1 rounded-xl border border-line bg-paper-raised p-2 shadow-lg">
                 <button type="button" className="rounded-md px-2 py-1.5 text-left text-xs hover:bg-paper disabled:opacity-40"
-                  disabled={publishing || saving || !validTitle || conflicting} onClick={saveNow}>
+                  disabled={busy || saving || !validTitle || conflicting} onClick={saveNow}>
                   保存草稿
                 </button>
                 <button type="button" className="rounded-md px-2 py-1.5 text-left text-xs hover:bg-paper disabled:opacity-40"
-                  disabled={publishing || uploads > 0} onClick={() => switchMode(editorMode === "source" ? "visual" : "source")}>
+                  disabled={busy || uploads > 0} onClick={() => switchMode(editorMode === "source" ? "visual" : "source")}>
                   {editorMode === "source" ? "可视编辑" : "Markdown 源码"}
                 </button>
                 {serverPost.md_url && (
@@ -334,9 +392,10 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
             <span>{conflicting
               ? "后台已有新版本。当前修改仍在页面中，复制后可重新加载草稿。"
               : error.cause.message || "操作失败，当前修改仍在页面中。"}</span>
-            <button type="button" className={ghostButtonClass} disabled={publishing || saving || (!validTitle && !conflicting)}
-              onClick={conflicting ? reloadDraft : publicationFailed ? publish : saveNow}>
-              {conflicting ? "重新加载" : publicationFailed ? "重试发布" : "重试保存"}
+            <button type="button" className={ghostButtonClass}
+              disabled={busy || saving || (!validTitle && !conflicting && error.action !== "discard")}
+              onClick={conflicting ? reloadDraft : errorAction.handler}>
+              {conflicting ? "重新加载" : errorAction.label}
             </button>
           </div>
         )}
@@ -355,12 +414,12 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
                 </button>
               </div>
               <label className="sr-only" htmlFor="draft-title">文章标题</label>
-              <input id="draft-title" value={fields.title} readOnly={publishing}
+              <input id="draft-title" value={fields.title} readOnly={busy}
                 onChange={(event) => updateField("title", event.target.value)}
                 placeholder="文章标题"
                 className="w-full border-0 bg-transparent py-2 font-display text-3xl font-semibold text-ink outline-none placeholder:text-ink-faint focus-visible:outline-none sm:text-4xl" />
               {showSettings && (
-                <fieldset id="article-settings" disabled={publishing}
+                <fieldset id="article-settings" disabled={busy}
                   className="mt-4 grid gap-4 rounded-xl border border-line bg-paper p-4 sm:grid-cols-[1fr_2fr]">
                   <label className="grid content-start gap-1.5 text-xs font-medium text-ink-soft">
                     专栏
@@ -385,11 +444,18 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
           {editorMode === "visual" && (
             <div hidden={preview}>
               <RichArticleEditor
+                key={editorGeneration}
                 value={fields.content}
                 readRef={richRead}
-                readonly={publishing}
-                onChange={(content) => updateField("content", content)}
-                onIncompatible={(message) => { setFormatNotice(message); setEditorMode("source"); }}
+                readonly={busy}
+                onChange={(content) => {
+                  if (activeEditor.current === editorGeneration) updateField("content", content);
+                }}
+                onIncompatible={(message) => {
+                  if (activeEditor.current !== editorGeneration) return;
+                  setFormatNotice(message);
+                  setEditorMode("source");
+                }}
                 uploadImage={uploadImage}
                 resolveImage={resolveImage}
               />
@@ -397,7 +463,7 @@ function DraftEditor({ initialPost, columns, postPath, token, returnTo, onReload
           )}
           {editorMode === "source" && !preview && (
             <textarea className="min-h-[30rem] w-full resize-y rounded-xl border border-line bg-paper p-4 font-mono text-sm leading-relaxed"
-              aria-label="Markdown 正文" placeholder="输入 Markdown 正文…" spellCheck={false} readOnly={publishing}
+              aria-label="Markdown 正文" placeholder="输入 Markdown 正文…" spellCheck={false} readOnly={busy}
               value={fields.content} onChange={(event) => updateField("content", event.target.value)} />
           )}
           {preview && (

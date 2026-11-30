@@ -4,6 +4,7 @@ import Photos from "./pages/Photos";
 import Login from "./pages/login";
 import Blogs from "./pages/Blogs";
 import BlogPost from "./pages/BlogPost";
+import { PRIVATE_PHOTOS_PATH } from "./lib/photo-routes";
 
 const Admin = lazy(() => import("./pages/admin"));
 const Editor = lazy(() => import("./pages/Editor"));
@@ -18,7 +19,8 @@ export default function App() {
       <Suspense fallback={<AdminLoading />}>
         <Routes>
           <Route path="/" element={<Blogs />} />
-          <Route path="/photos" element={<Photos />} />
+          <Route path="/photos" element={<Photos key="public" />} />
+          <Route path={PRIVATE_PHOTOS_PATH} element={<Photos key="private" privateGallery />} />
           <Route path="/login" element={<Login />} />
           <Route path="/admin" element={<Admin />} />
           <Route path="/editor" element={<Editor />} />
