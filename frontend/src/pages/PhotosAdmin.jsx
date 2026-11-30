@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { LockKeyhole } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import PrivatePhotoImage from "@/components/ui/private-photo-image";
+import PhotoThumbnail from "@/components/ui/photo-thumbnail";
+import PhotoPreview from "@/components/ui/photo-preview";
+import { ADMIN_THUMB_SIZES } from "@/lib/photo-variants";
+import { usePrivatePhotoCache } from "@/lib/use-private-photo";
 import { useToast } from "@/components/ui/toast";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import PhotoUploadDialog from "./PhotoUploadDialog";
@@ -21,16 +24,19 @@ function visibility(album) {
   return album.private ? "私密" : "公开";
 }
 
-function thumbnail({ photo, token, active, onUnauthorized, className }) {
-  if (!photo.private) return <img src={photo.thumb} alt="" loading="lazy" className={className} />;
-  return active ? (
-    <PrivatePhotoImage
-      src={photo.thumb}
+function thumbnail({ photo, token, active, cache, onUnauthorized, className, sizes = ADMIN_THUMB_SIZES, onReady }) {
+  return active || !photo.private ? (
+    <PhotoThumbnail
+      photo={photo}
       token={token}
+      cache={cache}
       alt=""
       className={className}
       placeholderClassName={className + " bg-paper text-ink-soft"}
+      constrainAspect
+      sizes={sizes}
       onUnauthorized={onUnauthorized}
+      onReady={onReady}
     />
   ) : null;
 }
@@ -49,12 +55,21 @@ export default function PhotosAdmin({ active, token }) {
   const [target, setTarget] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [privatePreview, setPrivatePreview] = useState(null);
+  const [previouslyActive, setPreviouslyActive] = useState(active);
   const requestId = useRef(0);
+  const thumbnailSources = useRef(new Map());
+  const cache = usePrivatePhotoCache(active, token);
+
+  if (active !== previouslyActive) {
+    setPreviouslyActive(active);
+    if (!active) setPrivatePreview(null);
+  }
 
   const onUnauthorized = useCallback(() => {
+    cache.clear();
     if (localStorage.getItem("token") === token) localStorage.removeItem("token");
     navigate("/login", { replace: true });
-  }, [navigate, token]);
+  }, [cache, navigate, token]);
 
   const request = useCallback(async (path, { method = "GET", body, signal } = {}) => {
     const headers = { Authorization: "Bearer " + token };
@@ -84,6 +99,9 @@ export default function PhotosAdmin({ active, token }) {
       const albums = await request("/api/admin/albums", { signal });
       if (signal?.aborted || id !== requestId.current) return;
       setData(albums);
+      setPrivatePreview((previous) => previous && albums.all_photos.some(
+        (photo) => photo.private && photo.folder === previous.folder
+      ) ? previous : null);
       setLoadError("");
     } catch (error) {
       if (signal?.aborted || id !== requestId.current) return;
@@ -101,6 +119,9 @@ export default function PhotosAdmin({ active, token }) {
   const albums = data?.albums || [];
   const destinations = [...albums, data?.uncategorized || uncategorized];
   const photos = data?.all_photos || [];
+  const previewPhoto = active && privatePreview && photos.find(
+    (photo) => photo.private && photo.folder === privatePreview.folder
+  );
   const albumByFolder = new Map(albums.flatMap((album) => album.photos.map((photo) => [photo.folder, album])));
   const keyword = search.trim().toLocaleLowerCase();
   const filtered = photos.filter((photo) => {
@@ -109,6 +130,11 @@ export default function PhotosAdmin({ active, token }) {
   });
   const selectedSet = new Set(selected);
   const visibleSelected = filtered.filter((photo) => selectedSet.has(photo.folder)).map((photo) => photo.folder);
+
+  function previewPrivatePhoto(photo) {
+    const source = thumbnailSources.current.get(photo.folder);
+    setPrivatePreview({ folder: photo.folder, thumbnail: cache.peek(source, token) });
+  }
 
   function toggle(folder) {
     setSelected((previous) => previous.includes(folder)
@@ -205,6 +231,7 @@ export default function PhotosAdmin({ active, token }) {
             request={request}
             refresh={refresh}
             token={token}
+            cache={cache}
             onUnauthorized={onUnauthorized}
             disabled={!data || Boolean(loadError)}
             onRemoved={(id) => {
@@ -291,7 +318,13 @@ export default function PhotosAdmin({ active, token }) {
           </div>
           <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             {filtered.map((photo) => {
-              const image = thumbnail({ photo, token, active, onUnauthorized, className: "aspect-square w-full object-cover" });
+              const image = thumbnail({
+                photo, token, active, cache, onUnauthorized,
+                className: "aspect-square w-full object-cover",
+                onReady: (source) => {
+                  if (photo.private) thumbnailSources.current.set(photo.folder, source);
+                },
+              });
               return (
                 <li key={photo.folder} className="relative min-w-0 overflow-hidden rounded-xl border border-line bg-paper-raised">
                   <label className="absolute left-2 top-2 z-10 flex size-7 cursor-pointer items-center justify-center rounded-md bg-paper-raised/95 shadow-sm">
@@ -305,7 +338,7 @@ export default function PhotosAdmin({ active, token }) {
                     <span className="sr-only">选择 {photo.folder}</span>
                   </label>
                   {photo.private ? (
-                    <button type="button" onClick={() => setPrivatePreview(photo)} aria-label={"预览私密照片 " + photo.folder} className="block w-full">
+                    <button type="button" onClick={() => previewPrivatePhoto(photo)} aria-label={"预览私密照片 " + photo.folder} className="block w-full">
                       {image}
                     </button>
                   ) : (
@@ -352,18 +385,16 @@ export default function PhotosAdmin({ active, token }) {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={active && Boolean(privatePreview)} onOpenChange={(open) => !open && setPrivatePreview(null)}>
+      <Dialog open={Boolean(previewPhoto)} onOpenChange={(open) => !open && setPrivatePreview(null)}>
         <DialogContent aria-describedby={undefined} className="flex h-[90vh] w-[95vw] max-w-5xl items-center justify-center rounded-2xl border-white/10 bg-[#191919] p-4 text-white">
           <DialogTitle className="sr-only">私密照片预览</DialogTitle>
-          {active && privatePreview && (
-            <PrivatePhotoImage
-              key={privatePreview.folder}
-              src={privatePreview.full}
+          {previewPhoto && (
+            <PhotoPreview
+              key={previewPhoto.folder}
+              photo={previewPhoto}
+              thumbnail={privatePreview.thumbnail}
               token={token}
-              alt={privatePreview.folder}
-              className="max-h-full max-w-full object-contain"
-              placeholderClassName="h-20 w-full text-white"
-              lazy={false}
+              cache={cache}
               onUnauthorized={onUnauthorized}
             />
           )}
@@ -373,7 +404,7 @@ export default function PhotosAdmin({ active, token }) {
   );
 }
 
-function PhotoAlbumsDialog({ active, albums, request, refresh, disabled, onRemoved, token, onUnauthorized }) {
+function PhotoAlbumsDialog({ active, albums, request, refresh, disabled, onRemoved, token, cache, onUnauthorized }) {
   const [open, setOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newPrivate, setNewPrivate] = useState(false);
@@ -500,7 +531,7 @@ function PhotoAlbumsDialog({ active, albums, request, refresh, disabled, onRemov
                   onClick={() => setCover(photo.folder)}
                   aria-label={"设为封面 " + photo.folder}
                 >
-                  {thumbnail({ photo, token, active, onUnauthorized, className: "aspect-square w-full object-cover" })}
+                  {thumbnail({ photo, token, active, cache, onUnauthorized, sizes: "180px", className: "aspect-square w-full object-cover" })}
                 </button>
               ))}
             </div>
@@ -547,7 +578,7 @@ function PhotoAlbumsDialog({ active, albums, request, refresh, disabled, onRemov
                       </form>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2">
-                        {album.cover && thumbnail({ photo: album.cover, token, active, onUnauthorized, className: "size-10 rounded-lg object-cover" })}
+                        {album.cover && thumbnail({ photo: album.cover, token, active, cache, onUnauthorized, sizes: "40px", className: "size-10 rounded-lg object-cover" })}
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-sm text-ink">{album.name}</p>
                           <p className="text-xs text-ink-soft">{visibility(album)} · {album.photos.length} 张照片</p>

@@ -1,24 +1,38 @@
 import json
+import re
 import shutil
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
-from PIL import Image, ImageOps, UnidentifiedImageError
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Response, UploadFile
+from PIL import Image, UnidentifiedImageError
 
 from auth import verify_token
+from photo_variants import VARIANT_FILES, read_photo_variants, write_photo_variants
 
 
 UNCATEGORIZED_ID = "__uncategorized__"
-SIZES = {800: 75, 2400: 85}
 NO_CACHE = "no-store"
 PRIVATE_NO_CACHE = "private, no-store"
+PUBLIC_REVALIDATE = "private, no-cache"
+
+
+def public_etag(stat):
+    fingerprint = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return f'W/"{sha256(str(fingerprint).encode("ascii")).hexdigest()}"'
+
+
+def etag_matches(condition, etag):
+    if not condition:
+        return False
+    return condition.strip() == "*" or etag[2:] in re.findall(r'(?:W/)?("[^"]*")', condition)
 
 
 class PhotoAlbums:
@@ -65,11 +79,12 @@ class PhotoAlbums:
         return path
 
     def scan(self, root):
-        folders = set()
+        folders = {}
         for entry in root.iterdir():
             if entry.is_dir() and not entry.is_symlink() and entry.resolve().parent == root and not entry.name.startswith((".upload-", ".album-")):
-                if self.safe_file(entry, "800.webp") is not None:
-                    folders.add(entry.name)
+                thumb = self.safe_file(entry, "800.webp")
+                if thumb is not None:
+                    folders[entry.name] = thumb.stat().st_mtime_ns
         return folders
 
     def read(self):
@@ -188,18 +203,34 @@ class PhotoAlbums:
     def photos(self, albums):
         private = self.scan(self.private)
         hidden = self.claimed_private(albums) | {folder.casefold() for folder in private}
-        public = {folder for folder in self.scan(self.public) if folder.casefold() not in hidden}
+        public = {folder: modified for folder, modified in self.scan(self.public).items() if folder.casefold() not in hidden}
         return public, private
 
-    def photo_payload(self, folder, private):
+    def photo_payload(self, folder, private, dimensions):
         base = "/api/private-media" if private else "/Media"
         path = f"{base}/{quote(folder, safe='')}"
-        return {"folder": folder, "thumb": f"{path}/800.webp", "full": f"{path}/2400.webp", "private": private}
+        variants = {str(size): {"url": f"{path}/{size}.webp", **pixels} for size, pixels in dimensions.items()}
+        largest = max(dimensions, default=800)
+        thumb = 800 if 800 in dimensions else min(dimensions, default=800)
+        pixels = dimensions.get(largest, {"width": None, "height": None})
+        return {"folder": folder, "thumb": f"{path}/{thumb}.webp", "full": f"{path}/{largest}.webp",
+                "private": private, **pixels, "variants": variants}
 
     def albums_payload(self, albums, public, private, audience):
-        def ordered(folders, hidden):
-            root = self.private if hidden else self.public
-            return sorted(folders, key=lambda folder: (root / folder / "800.webp").stat().st_mtime, reverse=True)
+        entries = []
+        if audience != "private":
+            entries.extend((folder, False, modified) for folder, modified in public.items())
+        if audience != "public":
+            entries.extend((folder, True, modified) for folder, modified in private.items())
+        entries.sort(key=lambda entry: entry[2], reverse=True)
+        photos_by_folder = {}
+
+        def get_photo(folder, hidden):
+            key = (folder, hidden)
+            if key not in photos_by_folder:
+                root = self.private if hidden else self.public
+                photos_by_folder[key] = self.photo_payload(folder, hidden, read_photo_variants(root / folder))
+            return photos_by_folder[key]
 
         result = []
         used = set()
@@ -208,22 +239,17 @@ class PhotoAlbums:
             if (audience == "public" and hidden) or (audience == "private" and not hidden):
                 continue
             available = private if hidden else public
-            folders = ordered(available.intersection(album["photos"]), hidden)
-            photos = [self.photo_payload(folder, hidden) for folder in folders]
+            folders = sorted(available.keys() & set(album["photos"]), key=available.get, reverse=True)
+            photos = [get_photo(folder, hidden) for folder in folders]
             cover = next((photo for photo in photos if photo["folder"] == album.get("cover")), photos[0] if photos else None)
             result.append({"id": album["id"], "name": album["name"], "cover": cover, "photos": photos, "private": hidden})
             used.update(folders)
 
-        unassigned = [] if audience == "private" else [self.photo_payload(folder, False) for folder in ordered(public - used, False)]
+        unassigned = [get_photo(folder, hidden) for folder, hidden, _ in entries if not hidden and folder not in used]
         uncategorized = {"id": UNCATEGORIZED_ID, "name": "未分类", "photos": unassigned,
                          "cover": unassigned[0] if unassigned else None, "private": False}
-        visible_public = public if audience != "private" else set()
-        visible_private = private if audience == "admin" else private & used if audience == "private" else set()
-        all_photos = [(folder, False) for folder in visible_public] + [(folder, True) for folder in visible_private]
-        all_photos.sort(key=lambda photo: ((self.private if photo[1] else self.public) / photo[0] / "800.webp").stat().st_mtime,
-                        reverse=True)
-        return {"albums": result, "uncategorized": uncategorized,
-                "all_photos": [self.photo_payload(*photo) for photo in all_photos]}
+        all_photos = [get_photo(folder, hidden) for folder, hidden, _ in entries if audience != "private" or folder in used]
+        return {"albums": result, "uncategorized": uncategorized, "all_photos": all_photos}
 
     @staticmethod
     def find(albums, album_id):
@@ -266,20 +292,30 @@ class PhotoAlbums:
             albums = self.read()
             return self.albums_payload(albums, *self.photos(albums), audience)
 
-    def image(self, folder, size, private):
-        if size not in ("800.webp", "2400.webp"):
-            raise HTTPException(404, "照片不存在")
+    def image(self, folder, size, private, if_none_match=None, head=False):
+        cache_control = PRIVATE_NO_CACHE if private else NO_CACHE
+        if size not in VARIANT_FILES:
+            raise HTTPException(404, "照片不存在", headers={"Cache-Control": cache_control})
         with self.locked():
             if not private:
                 albums = self.read()
                 if folder.casefold() in self.claimed_private(albums) or self.directory(self.private, folder).exists():
-                    raise HTTPException(404, "照片不存在")
+                    raise HTTPException(404, "照片不存在", headers={"Cache-Control": cache_control})
             directory = self.directory(self.private if private else self.public, folder)
             image = self.safe_file(directory, size)
             if image is None:
-                raise HTTPException(404, "照片不存在")
-            return Response(image.read_bytes(), media_type="image/webp",
-                            headers={"Cache-Control": PRIVATE_NO_CACHE if private else NO_CACHE})
+                raise HTTPException(404, "照片不存在", headers={"Cache-Control": cache_control})
+            headers = {"Cache-Control": cache_control}
+            if not private:
+                stat = image.stat()
+                etag = public_etag(stat)
+                headers = {"Cache-Control": PUBLIC_REVALIDATE, "ETag": etag}
+                if etag_matches(if_none_match, etag):
+                    return Response(status_code=304, headers=headers)
+                if head:
+                    headers["Content-Length"] = str(stat.st_size)
+                    return Response(media_type="image/webp", headers=headers)
+            return Response(image.read_bytes(), media_type="image/webp", headers=headers)
 
     def router(self):
         router = APIRouter()
@@ -313,9 +349,12 @@ class PhotoAlbums:
             return Response(path.read_bytes(), media_type="image/webp", headers={"Cache-Control": NO_CACHE})
 
         @router.get("/Media/{folder}/{size}")
+        def public_image(folder: str, size: str, if_none_match: Annotated[Optional[str], Header()] = None):
+            return self.image(folder, size, False, if_none_match)
+
         @router.head("/Media/{folder}/{size}")
-        def public_image(folder: str, size: str):
-            return self.image(folder, size, False)
+        def public_image_head(folder: str, size: str, if_none_match: Annotated[Optional[str], Header()] = None):
+            return self.image(folder, size, False, if_none_match, head=True)
 
         @router.get("/api/private-media/{folder}/{size}", dependencies=[Depends(verify_token)])
         def private_image(folder: str, size: str):
@@ -434,11 +473,7 @@ class PhotoAlbums:
                 converted.mkdir()
                 try:
                     with Image.open(file.file) as original:
-                        image = ImageOps.exif_transpose(original).convert("RGB")
-                        for target, quality in SIZES.items():
-                            scaled = image.copy()
-                            scaled.thumbnail((target, target), Image.Resampling.LANCZOS)
-                            scaled.save(converted / f"{target}.webp", "WEBP", quality=quality, method=6)
+                        dimensions = write_photo_variants(original, converted)
                 except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
                     raise HTTPException(400, "无法读取该图片") from error
 
@@ -458,7 +493,7 @@ class PhotoAlbums:
                     if target is not None:
                         target["photos"].append(folder)
                     self.relocate_and_save(albums, [(converted, private if hidden else public)])
-            return {"msg": "上传并转换成功", **self.photo_payload(folder, hidden)}
+            return {"msg": "上传并转换成功", **self.photo_payload(folder, hidden, dimensions)}
 
         @router.delete("/api/delete", dependencies=[Depends(verify_token)])
         def delete_photo(folder: str):

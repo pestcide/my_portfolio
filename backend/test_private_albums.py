@@ -10,6 +10,7 @@ from fastapi import HTTPException, Response, UploadFile
 from PIL import Image
 from starlette.datastructures import Headers
 
+from photo_variants import read_photo_variants
 from private_albums import PhotoAlbums, UNCATEGORIZED_ID
 
 
@@ -47,17 +48,31 @@ class PrivateAlbumTests(unittest.TestCase):
     def test_legacy_import_private_albums_and_direct_urls(self):
         existing = self.media / "原有 照片"
         existing.mkdir()
-        (existing / "800.webp").write_bytes(b"original")
+        Image.new("RGB", (800, 450)).save(existing / "800.webp")
+        Image.new("RGB", (1600, 900)).save(existing / "2400.webp")
         legacy = json.dumps({"albums": [
             {"id": "legacy", "name": "旧相册", "photos": [existing.name], "cover": existing.name}
         ]}, ensure_ascii=False).encode()
         (self.media / "albums.json").write_bytes(legacy)
-        self.assertEqual(self.call("public_albums", Response())["albums"][0]["cover"]["folder"], existing.name)
+        with patch("private_albums.read_photo_variants", wraps=read_photo_variants) as inspect:
+            public = self.call("public_albums", Response())
+        cover = public["albums"][0]["cover"]
+        self.assertEqual(cover, public["all_photos"][0])
+        self.assertEqual(cover["folder"], existing.name)
+        self.assertEqual(set(cover["variants"]), {"800", "2400"})
+        self.assertEqual((cover["width"], cover["height"]), (1600, 900))
+        self.assertEqual(cover["thumb"], cover["variants"]["800"]["url"])
+        self.assertEqual(cover["full"], cover["variants"]["2400"]["url"])
+        inspect.assert_called_once_with(existing)
 
         private = self.album("私密相册", True)
         photo = self.upload("单独 照片", private, True)
         self.assertTrue(photo["private"])
-        self.assertTrue((self.albums.private / photo["folder"] / "2400.webp").is_file())
+        self.assertEqual(set(photo["variants"]), {"400", "800", "1280", "2400"})
+        for size, variant in photo["variants"].items():
+            self.assertTrue((self.albums.private / photo["folder"] / f"{size}.webp").is_file())
+            self.assertEqual((variant["width"], variant["height"]), (3, 2))
+            self.assertTrue(variant["url"].startswith("/api/private-media/"))
         self.assertFalse((self.media / photo["folder"]).exists())
         self.assertEqual((self.media / "albums.json").read_bytes(), legacy)
         self.assertIn(private, self.albums.metadata.read_text(encoding="utf-8"))
@@ -86,7 +101,7 @@ class PrivateAlbumTests(unittest.TestCase):
         self.assertFalse((self.albums.private / "blocked").exists())
 
         self.call("update_album", album, {"private": False})
-        self.assertEqual(self.call("public_image", "switch", "800.webp").headers["cache-control"], "no-store")
+        self.assertEqual(self.call("public_image", "switch", "800.webp").headers["cache-control"], "private, no-cache")
         self.assert_status(404, "private_image", "switch", "800.webp")
         private = self.album("移入私密", True)
         self.call("move_photos", private, {"folders": ["switch"], "expected_private": True})
@@ -97,6 +112,50 @@ class PrivateAlbumTests(unittest.TestCase):
         self.call("delete_photo", "switch")
         self.call("delete_album", private)
         self.assert_status(404, "private_image", "switch", "800.webp")
+
+    def test_public_etag_revalidates_only_currently_public_photos(self):
+        album = self.album("ETag")
+        uploaded = self.upload("etag", album, False)
+        self.assertTrue(uploaded["variants"]["400"]["url"].startswith("/Media/"))
+        original = self.call("public_image", "etag", "400.webp")
+        etag = original.headers["etag"]
+        self.assertEqual(original.status_code, 200)
+        self.assertEqual(original.headers["cache-control"], "private, no-cache")
+
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("matched ETag must not read bytes")):
+            cached = self.call("public_image", "etag", "400.webp", f'"other", {etag[2:]}')
+            self.assertEqual(self.call("public_image", "etag", "400.webp", "*").status_code, 304)
+            head = self.call("public_image_head", "etag", "400.webp")
+        self.assertEqual(cached.status_code, 304)
+        self.assertEqual(cached.headers["etag"], etag)
+        self.assertEqual(cached.headers["cache-control"], "private, no-cache")
+        self.assertEqual(cached.body, b"")
+        self.assertEqual(head.headers["etag"], etag)
+        self.assertEqual(head.headers["content-length"], str(len(original.body)))
+        self.assertEqual(head.body, b"")
+        self.assertEqual(self.call("public_image", "etag", "400.webp", '"not-the-tag"').status_code, 200)
+
+        self.call("update_album", album, {"private": True})
+        for condition in (etag, "*"):
+            with self.assertRaises(HTTPException) as missing:
+                self.call("public_image", "etag", "400.webp", condition)
+            self.assertEqual(missing.exception.status_code, 404)
+            self.assertEqual(missing.exception.headers["Cache-Control"], "no-store")
+        private = self.albums.image("etag", "400.webp", True, etag)
+        self.assertEqual(private.status_code, 200)
+        self.assertNotIn("etag", private.headers)
+        self.assertEqual(private.headers["cache-control"], "private, no-store")
+        self.assertEqual(private.body, original.body)
+
+    def test_legacy_without_full_size_uses_existing_thumbnail(self):
+        folder = self.media / "thumb-only"
+        folder.mkdir()
+        Image.new("RGB", (600, 800)).save(folder / "800.webp")
+        photo = self.call("public_photos", Response())[0]
+        self.assertEqual(photo["thumb"], photo["full"])
+        self.assertEqual(set(photo["variants"]), {"800"})
+        self.assertEqual((photo["width"], photo["height"]), (600, 800))
+        self.assert_status(404, "public_image", folder.name, "400.webp", "*")
 
     def test_concurrent_uploads_keep_membership_and_failed_publication_rolls_back(self):
         album = self.album("批量上传", True)

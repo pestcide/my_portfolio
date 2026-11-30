@@ -178,7 +178,8 @@ sudo nginx -c /path/to/nginx.conf -s reload
 
 ## 📦 图片管理
 
-- 上传的原图会被转换为 `800.webp` 缩略图和 `2400.webp` 大图。公开照片存放于 `Media/<name>/`。
+- 上传会生成 `400.webp`、`800.webp` 缩略图、`1280.webp` 预览图和 `2400.webp` 大图。公开照片存放于 `Media/<name>/`。已经加载的缩略图会先出现在预览中，「查看高清图」会按需加载 `2400.webp`。
+- 在项目根目录运行 `python backend/backfill_photo_variants.py`，可为现有公开和私密照片补齐新档位。脚本保留已有图片文件，可重复运行。
 - 在后台「照片 → 管理专辑」可以创建私密专辑，或修改已有专辑的可见范围。通过相册页的「私密相册」入口，使用现有后台账号登录后即可查看。
 - 私密照片与相册配置存放在 `backend/.private-media/`，备份和迁移时应与 `Media/` 一起保存。部署时让 Nginx 将 `/Media/` 转发到 FastAPI。公开照片改为私密后，原公开链接会失效，已被下载的副本和旧缓存仍可能存在。
 - 如果需要离线预处理本地图片，可使用 `python backend/generate_photos.py`，将 `src/assets/photos` 目录下的图片按同样的规则生成 WebP 文件。

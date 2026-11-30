@@ -1,26 +1,15 @@
-import { useCallback, useState, useEffect } from "react";
+import { useCallback, useState, useEffect, useRef } from "react";
 import { Link, Navigate, useLocation, useSearchParams, useNavigate } from "react-router-dom";
 import { LockKeyhole } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import PrivatePhotoImage from "@/components/ui/private-photo-image";
+import PhotoThumbnail from "@/components/ui/photo-thumbnail";
+import PhotoPreview from "@/components/ui/photo-preview";
 import { PRIVATE_PHOTOS_PATH, privatePhotosLogin } from "@/lib/photo-routes";
+import { GALLERY_THUMB_SIZES } from "@/lib/photo-variants";
+import { usePrivatePhotoCache } from "@/lib/use-private-photo";
 import { ghostButtonClass } from "@/lib/ui-classes";
 
 const ALL_ID = "__all__";
-
-/** 图片淡入 */
-function FadeImg({ className = "", ...props }) {
-  const [loaded, setLoaded] = useState(false);
-  return (
-    <img
-      {...props}
-      loading="lazy"
-      decoding="async"
-      onLoad={() => setLoaded(true)}
-      className={`${className} img-fade ${loaded ? "loaded" : ""}`}
-    />
-  );
-}
 
 export default function Photos({ privateGallery = false }) {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -36,13 +25,16 @@ export default function Photos({ privateGallery = false }) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const thumbnailSources = useRef(new Map());
+  const cache = usePrivatePhotoCache(privateGallery, token);
 
   const activeId = searchParams.get("album") || ALL_ID;
 
   const redirectToLogin = useCallback(() => {
+    cache.clear();
     if (localStorage.getItem("token") === token) localStorage.removeItem("token");
     navigate(privatePhotosLogin(window.location.search), { replace: true });
-  }, [navigate, token]);
+  }, [cache, navigate, token]);
 
   useEffect(() => {
     if (privateGallery && !token) return;
@@ -112,16 +104,26 @@ export default function Photos({ privateGallery = false }) {
   const previewIndex = preview
     ? photos.findIndex((p) => p.folder === preview.folder)
     : -1;
+  const previewPhoto = photos[previewIndex];
+
+  function showPreview(photo) {
+    const loaded = thumbnailSources.current.get(photo.folder);
+    setPreview({
+      folder: photo.folder,
+      thumbnail: privateGallery ? cache.peek(loaded?.source, token) : null,
+      thumbnailImage: privateGallery ? null : loaded?.image,
+    });
+  }
 
   function stepPreview(dir) {
     if (previewIndex < 0 || photos.length === 0) return;
     const next =
       (previewIndex + dir + photos.length) % photos.length;
-    setPreview(photos[next]);
+    showPreview(photos[next]);
   }
 
   useEffect(() => {
-    if (!preview) return;
+    if (!previewPhoto) return;
     const handler = (e) => {
       if (e.key === "ArrowRight") stepPreview(1);
       if (e.key === "ArrowLeft") stepPreview(-1);
@@ -239,30 +241,26 @@ export default function Photos({ privateGallery = false }) {
               </div>
             ) : (
               <div className="columns-2 md:columns-4 xl:columns-5 gap-4 space-y-4">
-                {photos.map((photo) => (
+                {photos.map((photo, index) => (
                   <button
                     type="button"
                     key={photo.folder}
                     aria-label={"预览 " + photo.folder}
                     className="group block w-full break-inside-avoid rounded-xl text-left"
-                    onClick={() => setPreview(photo)}
+                    onClick={() => showPreview(photo)}
                   >
-                    {privateGallery ? (
-                      <PrivatePhotoImage
-                        src={photo.thumb}
-                        token={token}
-                        alt={photo.folder}
-                        onUnauthorized={redirectToLogin}
-                        className="w-full rounded-xl shadow-sm"
-                        placeholderClassName="aspect-[4/3] w-full rounded-xl bg-paper-raised text-ink-soft"
-                      />
-                    ) : (
-                      <FadeImg
-                        src={photo.thumb}
-                        alt={photo.folder}
-                        className="w-full rounded-xl transition-transform duration-300 group-hover:scale-[1.02] shadow-[0_2px_12px_rgba(25,25,25,0.08)]"
-                      />
-                    )}
+                    <PhotoThumbnail
+                      photo={photo}
+                      sizes={GALLERY_THUMB_SIZES}
+                      token={token}
+                      cache={cache}
+                      privateImage={privateGallery}
+                      highPriority={index < 2}
+                      onUnauthorized={redirectToLogin}
+                      onReady={(source, image) => thumbnailSources.current.set(photo.folder, { source, image })}
+                      className="h-auto w-full rounded-xl transition-transform duration-300 group-hover:scale-[1.02] shadow-[0_2px_12px_rgba(25,25,25,0.08)]"
+                      placeholderClassName="w-full rounded-xl bg-paper-raised text-ink-soft"
+                    />
                   </button>
                 ))}
               </div>
@@ -272,7 +270,7 @@ export default function Photos({ privateGallery = false }) {
       </div>
 
       {/* ===== 预览弹窗（保留暗底） ===== */}
-      <Dialog open={!!preview} onOpenChange={() => setPreview(null)}>
+      <Dialog open={Boolean(previewPhoto)} onOpenChange={() => setPreview(null)}>
         <DialogContent
           aria-describedby={undefined}
           className="
@@ -290,22 +288,18 @@ export default function Photos({ privateGallery = false }) {
           "
         >
           <DialogTitle className="sr-only">照片预览</DialogTitle>
-          {preview && (
+          {previewPhoto && (
             <>
-              {privateGallery ? (
-                <PrivatePhotoImage
-                  key={preview.folder}
-                  src={preview.full}
-                  token={token}
-                  alt={preview.folder}
-                  onUnauthorized={redirectToLogin}
-                  lazy={false}
-                  className="max-h-full max-w-full object-contain"
-                  placeholderClassName="h-24 w-full text-neutral-300"
-                />
-              ) : (
-                <img src={preview.full} alt={preview.folder} className="max-w-full max-h-full object-contain" />
-              )}
+              <PhotoPreview
+                key={previewPhoto.folder}
+                photo={previewPhoto}
+                thumbnail={preview.thumbnail}
+                thumbnailImage={preview.thumbnailImage}
+                token={token}
+                cache={cache}
+                privateImage={privateGallery}
+                onUnauthorized={redirectToLogin}
+              />
 
               {/* 计数 + 操作提示 */}
               {previewIndex >= 0 && (

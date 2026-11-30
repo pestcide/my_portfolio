@@ -1,82 +1,107 @@
 import { useEffect, useRef, useState } from "react";
+import { usePrivatePhoto } from "@/lib/use-private-photo";
 
-function mediaPath(source) {
-  if (typeof source !== "string" || !source.startsWith("/api/private-media/")) {
-    throw new Error("无效的私密图片地址");
-  }
-  const parsed = new URL(source, window.location.origin);
-  if (parsed.origin !== window.location.origin || !/^\/api\/private-media\/[^/]+\/(800|2400)\.webp$/.test(parsed.pathname)) {
-    throw new Error("无效的私密图片地址");
-  }
-  return parsed.pathname;
+const nearbyCallbacks = new WeakMap();
+let viewportObserver;
+
+function watchNearby(element, callback) {
+  viewportObserver ??= new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      nearbyCallbacks.get(target)?.();
+      nearbyCallbacks.delete(target);
+      viewportObserver.unobserve(target);
+    }
+  }, { rootMargin: "160px 0px" });
+
+  nearbyCallbacks.set(element, callback);
+  viewportObserver.observe(element);
+  return () => {
+    nearbyCallbacks.delete(element);
+    viewportObserver.unobserve(element);
+  };
 }
 
 export default function PrivatePhotoImage({
   src,
+  variants = [],
+  dimensions,
   token,
+  cache,
   alt,
   className = "",
   placeholderClassName = "",
-  lazy = true,
+  highPriority = false,
   onUnauthorized,
+  onReady,
 }) {
-  const placeholder = useRef(null);
-  const [intersected, setIntersected] = useState(() => typeof IntersectionObserver === "undefined");
-  const [result, setResult] = useState(null);
-  const ready = !lazy || intersected;
+  const frame = useRef(null);
+  const [nearViewport, setNearViewport] = useState(() => typeof IntersectionObserver === "undefined");
+  const [pixelWidth, setPixelWidth] = useState(0);
+  const responsive = variants.length > 1;
 
   useEffect(() => {
-    if (!lazy || intersected || !placeholder.current) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
+    if (nearViewport || !frame.current) return;
+    return watchNearby(frame.current, () => setNearViewport(true));
+  }, [nearViewport]);
+
+  useEffect(() => {
+    const element = frame.current;
+    if (!nearViewport || !responsive || !element) return;
+
+    const measure = () => {
+      setPixelWidth(Math.ceil(element.getBoundingClientRect().width * (window.devicePixelRatio || 1)));
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(element);
+      window.addEventListener("resize", measure);
+      return () => {
         observer.disconnect();
-        setIntersected(true);
-      }
-    });
-    observer.observe(placeholder.current);
-    return () => observer.disconnect();
-  }, [intersected, lazy]);
-
-  useEffect(() => {
-    if (!ready || !token) return;
-    const controller = new AbortController();
-    let objectUrl;
-
-    async function load() {
-      try {
-        const response = await fetch(mediaPath(src), {
-          headers: { Authorization: "Bearer " + token },
-          signal: controller.signal,
-          cache: "no-store",
-          credentials: "omit",
-          redirect: "error",
-        });
-        if (controller.signal.aborted) return;
-        if (response.status === 401 || response.status === 403) onUnauthorized?.();
-        if (!response.ok) throw new Error("无法加载私密图片");
-        const blob = await response.blob();
-        if (controller.signal.aborted) return;
-        objectUrl = URL.createObjectURL(blob);
-        setResult({ src, token, objectUrl });
-      } catch {
-        if (!controller.signal.aborted) setResult({ src, token, error: true });
-      }
+        window.removeEventListener("resize", measure);
+      };
     }
 
-    void load();
+    const animation = requestAnimationFrame(measure);
+    window.addEventListener("resize", measure);
     return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      cancelAnimationFrame(animation);
+      window.removeEventListener("resize", measure);
     };
-  }, [ready, src, token, onUnauthorized]);
+  }, [nearViewport, responsive]);
 
-  const current = ready && result && result.src === src && result.token === token ? result : null;
-  if (current?.objectUrl) {
-    return <img src={current.objectUrl} alt={alt} className={className} decoding="async" draggable={false} />;
-  }
+  const target = responsive && pixelWidth
+    ? (variants.find((variant) => variant.width >= pixelWidth) || variants.at(-1)).url
+    : variants[0]?.url || src;
+  const activeSrc = nearViewport && (!responsive || pixelWidth) ? target : null;
+  const result = usePrivatePhoto({
+    src: activeSrc,
+    cache,
+    token,
+    priority: highPriority ? "high" : "auto",
+    onUnauthorized,
+  });
+
   return (
-    <span ref={placeholder} className={"grid place-items-center text-center text-xs " + placeholderClassName}>
-      {current?.error ? "图片加载失败" : <span className="sr-only">正在加载图片</span>}
+    <span
+      ref={frame}
+      style={dimensions ? { aspectRatio: dimensions.width + " / " + dimensions.height } : undefined}
+      className={"block " + placeholderClassName}
+    >
+      {result?.url ? (
+        <img
+          src={result.url}
+          alt={alt}
+          className={className}
+          decoding="async"
+          draggable={false}
+          onLoad={() => onReady?.(activeSrc)}
+        />
+      ) : (
+        <span className="grid h-full min-h-4 w-full place-items-center px-1 text-center text-xs">
+          {result?.error ? "图片加载失败" : <span className="sr-only">正在加载图片</span>}
+        </span>
+      )}
     </span>
   );
 }
